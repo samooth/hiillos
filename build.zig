@@ -42,7 +42,6 @@ fn options(b: *std.Build) Opts {
         .cpu_arch = .x86_64,
         .os_tag = .other,
         .abi = .none,
-        .dynamic_linker = .init("initfs:///sbin/pm"),
     });
 
     const kernel_target = b.resolveTargetQuery(.{
@@ -78,7 +77,7 @@ fn options(b: *std.Build) Opts {
         // OVMF.fd path
         .ovmf_fd = b.option([]const u8, "ovmf",
             \\OVMF.fd path
-        ) orelse std.posix.getenv("OVMF_FD") orelse "/usr/share/ovmf/x64/OVMF.fd",
+        ) orelse b.graph.environ_map.get("OVMF_FD") orelse "/usr/share/ovmf/x64/OVMF.fd",
 
         // use GDB
         .gdb = b.option(@TypeOf(@as(Opts, undefined).gdb), "gdb",
@@ -354,13 +353,14 @@ fn createInitfsTarZstProcesses(
         .getPath3(b, null);
 
     var userspace_src_dir = try userspace_src_dir_path.openDir(
+        b.graph.io,
         "",
         .{ .iterate = true },
     );
-    defer userspace_src_dir.close();
+    defer userspace_src_dir.close(b.graph.io);
 
     var it = userspace_src_dir.iterate();
-    while (try it.next()) |entry| {
+    while (try it.next(b.graph.io)) |entry| {
         // root doesn't go into initfs.tar.zst
         if (std.mem.eql(u8, entry.name, "root")) continue;
 
@@ -424,13 +424,13 @@ fn createInitfsTarZstAssets(
 ) !void {
     const asset_dir_path = b.path("asset").getPath3(b, null);
 
-    var asset_dir = try asset_dir_path.openDir("", .{ .iterate = true });
-    defer asset_dir.close();
+    var asset_dir = try asset_dir_path.openDir(b.graph.io, "", .{ .iterate = true });
+    defer asset_dir.close(b.graph.io);
 
     var walker = try asset_dir.walk(b.allocator);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(b.graph.io)) |entry| {
         if (entry.kind != .file) continue;
 
         _ = initfs.addCopyFile(
@@ -443,20 +443,20 @@ fn createInitfsTarZstAssets(
 fn appendSources(b: *std.Build, writer: anytype, sub_path: []const u8) !void {
     const dir_path = b.path(sub_path).getPath3(b, null);
 
-    var dir = try dir_path.openDir("", .{ .iterate = true });
-    defer dir.close();
+    var dir = try dir_path.openDir(b.graph.io, "", .{ .iterate = true });
+    defer dir.close(b.graph.io);
 
     var walker = try dir.walk(b.allocator);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(b.graph.io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
 
-        const file = try entry.dir.openFile(entry.basename, .{});
-        defer file.close();
+        const file = try entry.dir.openFile(b.graph.io, entry.basename, .{});
+        defer file.close(b.graph.io);
 
-        try std.fmt.format(writer,
+        try writer.print(
             \\    "{s}",
             \\
         , .{entry.path});
@@ -466,10 +466,10 @@ fn appendSources(b: *std.Build, writer: anytype, sub_path: []const u8) !void {
 fn generateSourcesZig(b: *std.Build) !*std.Build.Module {
     // collect all kernel source files for the stack tracer
 
-    var sources_zig_contents: std.ArrayList(u8) = .{};
-    errdefer sources_zig_contents.deinit(b.allocator);
+    var sources_zig_contents: std.Io.Writer.Allocating = .init(b.allocator);
+    errdefer sources_zig_contents.deinit();
 
-    const sources_zig_writer = sources_zig_contents.writer(b.allocator);
+    const sources_zig_writer = &sources_zig_contents.writer;
     try sources_zig_writer.writeAll(
         \\pub const sources: []const []const u8 = &.{
         \\
@@ -483,7 +483,7 @@ fn generateSourcesZig(b: *std.Build) !*std.Build.Module {
     const kernel_source = b.addWriteFiles();
     const sources_zig = kernel_source.add(
         "sources.zig",
-        sources_zig_contents.items,
+        try sources_zig_contents.toOwnedSlice(),
     );
 
     return b.addModule("sources", .{
@@ -498,7 +498,7 @@ fn createKernelElf(
     rbtree: *std.Build.Module,
 ) !std.Build.LazyPath {
     const git_rev_run = b.addSystemCommand(&.{ "git", "rev-parse", "HEAD" });
-    const git_rev = git_rev_run.captureStdOut();
+    const git_rev = git_rev_run.captureStdOut(.{});
     const git_rev_mod = b.createModule(.{
         .root_source_file = git_rev,
     });
@@ -669,16 +669,11 @@ fn createFont(b: *std.Build, opts: *const Opts) *std.Build.Module {
 }
 
 fn createLibGui(b: *std.Build, abi: *std.Build.Module) *std.Build.Module {
-    const qoi = b.dependency("qoi", .{}).module("qoi");
-
     return b.addModule("gui", .{
         .root_source_file = b.path("src/gui/lib.zig"),
         .imports = &.{ .{
             .name = "abi",
             .module = abi,
-        }, .{
-            .name = "qoi",
-            .module = qoi,
         } },
     });
 }

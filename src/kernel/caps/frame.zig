@@ -80,7 +80,7 @@ pub const Frame = struct {
             .chunks = chunks,
             .chunk_size = chunk_size,
             .size_bytes = size_bytes,
-            .mappings = .{},
+            .mappings = .empty,
         };
 
         caps.incCount(.frame, .{
@@ -285,7 +285,7 @@ pub const Frame = struct {
         idx: u32,
         is_write: bool,
     ) error{Retry}!u32 {
-        if (self.is_transient) return Error.Retry;
+        if (self.is_transient) return error.Retry;
 
         const page = self.chunks[idx];
 
@@ -296,7 +296,7 @@ pub const Frame = struct {
 
         // trying to write, but it is not allocated yet
         // (either not initialized or intitialized to read-only)
-        if (is_not_init and is_write) return Error.Retry;
+        if (is_not_init and is_write) return error.Retry;
 
         // trying to read or exec while it is not allocated yet
         if (is_not_init) return caps.readonly_zero_page.parts.page;

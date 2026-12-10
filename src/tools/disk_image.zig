@@ -2,14 +2,10 @@ const std = @import("std");
 const gpt = @import("gpt.zig");
 const fat32 = @import("fat32.zig");
 
-pub var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.gpa;
 
-pub fn main() !void {
-    const alloc = gpa.allocator();
-    defer _ = gpa.deinit();
-
-    const args = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 3)
         return error.@"usage: disk-image <virtual-efi-system-root> <hiillos-img>";
 
@@ -18,26 +14,29 @@ pub fn main() !void {
 
     // std.debug.print("root={s}\nimg={s}\n", .{ virtual_efi_system_root, hiillos_img });
 
-    const cwd = std.fs.cwd();
+    const cwd = std.Io.Dir.cwd();
 
     const root = try cwd.openDir(
+        init.io,
         virtual_efi_system_root,
         .{ .iterate = true },
     );
 
     const disk_img = try cwd.createFile(
+        init.io,
         hiillos_img,
         .{},
     );
-    defer disk_img.close();
+    defer disk_img.close(init.io);
 
     var buffer: [0x10000]u8 = undefined;
-    var writer = disk_img.writer(&buffer);
+    var writer = disk_img.writer(init.io, &buffer);
 
     const esp_lba_first = 2048;
     const sector_size = 512;
     try writer.seekTo(esp_lba_first * sector_size);
     const size_sectors = try fat32.writePartition(
+        init.io,
         alloc,
         &writer,
         root,

@@ -2,23 +2,21 @@ const std = @import("std");
 
 //
 
-pub fn main() !void {
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
 
-    const args = try std.process.argsAlloc(arena);
+    const args = try init.minimal.args.toSlice(arena);
     if (args.len != 3) return error.@"missing output file argument";
 
-    const input_file = try std.fs.cwd().readFileAlloc(arena, args[1], 1_000_000);
+    const input_file = try std.Io.Dir.cwd().readFileAlloc(init.io, args[1], arena, .limited(1_000_000));
     const glyphs = try generateGlyphs(input_file);
 
-    var output_file = try std.fs.cwd().createFile(args[2], .{});
-    defer output_file.close();
+    var output_file = try std.Io.Dir.cwd().createFile(init.io, args[2], .{});
+    defer output_file.close(init.io);
 
     var buffer: [0x2000]u8 = undefined;
 
-    var output_writer = output_file.writer(&buffer);
+    var output_writer = output_file.writer(init.io, &buffer);
     const output = &output_writer.interface;
 
     // std.fmt.format(, , )

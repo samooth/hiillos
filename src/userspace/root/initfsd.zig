@@ -259,7 +259,7 @@ fn openDirHandlerInner(path: []const u8) Error!struct { caps.Frame, usize } {
             .uid = file_uid,
             .gid = file_gid,
             .size = file_size,
-            .mode = mode,
+            .mode = @as(u32, @bitCast(mode)),
         };
         abi.util.copyForwardsVolatile(
             u8,

@@ -231,7 +231,7 @@ pub const LimineUuid = extern struct {
 //
 
 pub export var mp: LimineMpRequest = .{
-    .flags = .{ .request_x86_64_x2apic = true },
+    .flags = @bitCast(LimineMpRequest.Flags{ .request_x86_64_x2apic = true }),
 };
 
 pub const LimineMpRequest = extern struct {
@@ -240,10 +240,12 @@ pub const LimineMpRequest = extern struct {
     },
     revision: u64 = 0,
     response: ?*LimineMpResponse = null,
-    flags: packed struct {
+    flags: u64,
+
+    pub const Flags = packed struct {
         request_x86_64_x2apic: bool,
         _: u63 = 0,
-    },
+    };
 };
 
 pub const LimineMpResponse = switch (builtin.cpu.arch) {
@@ -283,5 +285,5 @@ pub const LimineRsdpRequest = extern struct {
 
 pub const LimineRsdpResponse = extern struct {
     revision: u64,
-    address: addr.Phys,
+    address: usize,
 };

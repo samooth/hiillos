@@ -352,7 +352,7 @@ fn fuzzAgainstArrayList(_: void, input: []const u8) anyerror!void {
 
     var q: Deque(u32) = .{};
     defer q.deinit(gpa);
-    var l: std.ArrayList(u32) = .{};
+    var l: std.ArrayList(u32) = .empty;
     defer l.deinit(gpa);
 
     if (input.len < 2) return;

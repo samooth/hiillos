@@ -667,7 +667,7 @@ pub const DescriptorTablePtr = extern struct {
     base: u64,
 };
 
-pub const Gdt = extern struct {
+pub const Gdt = struct {
     ptr: DescriptorTablePtr,
     null_descriptor: GdtDescriptor = .{},
     descriptors: [6]GdtDescriptor,
@@ -1579,7 +1579,7 @@ pub const InterruptStackFrame = extern struct {
     rip: u64,
     /// code privilege level before the interrupt
     code_segment_selector: u16,
-    rflags: Rflags,
+    rflags: u64,
     /// stack pointer before the interrupt
     rsp: u64,
     /// stack(data) privilege level before the interrupt
@@ -1594,22 +1594,8 @@ pub const FxRegs = extern struct {
     fpu_opcode: u16 = 0,
     fpu_instruction_pointer_offset: u64 = 0,
     fpu_data_pointer_offset: u64 = 0,
-    mxcsr_mask: MxCsr = .{
-        .invalid_operation_mask = true,
-        .denormal_mask = true,
-        .divide_by_zero_mask = true,
-        .overflow_mask = true,
-        .underflow_mask = true,
-        .precision_mask = true,
-    },
-    mxcsr: MxCsr = .{
-        .invalid_operation_mask = true,
-        .denormal_mask = true,
-        .divide_by_zero_mask = true,
-        .overflow_mask = true,
-        .underflow_mask = true,
-        .precision_mask = true,
-    },
+    mxcsr_mask: u32 = 0xFFFF,
+    mxcsr: u32 = 0x1F80,
     mmx_regs: [8]u128 = @splat(0),
     xmm_regs: [16]u128 = @splat(0),
     _reserved1: [3]u128 = @splat(0),
@@ -1717,7 +1703,7 @@ pub const TrapRegs = extern struct {
     /// code privilege level before the interrupt
     code_segment_selector: u16 = GdtDescriptor.user_code_selector,
     /// r11 from syscalls
-    rflags: Rflags = .{ .interrupt_enable = true },
+    rflags: u64 = 0x202,
     /// stack pointer before the interrupt
     rsp: u64 = 0,
     /// stack(data) privilege level before the interrupt

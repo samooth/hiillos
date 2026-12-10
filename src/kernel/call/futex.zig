@@ -124,14 +124,14 @@ fn physAddr(
     comptime std.debug.assert(size == @alignOf(pointer.child));
 
     if (!std.mem.isAligned(futex_ptr.raw, size)) {
-        return Error.InvalidAddress;
+        return error.InvalidAddress;
     }
 
     var data_iter = thread.proc.vmem.data(futex_ptr, is_write);
     defer data_iter.deinit();
     // can fail with Error.Retry or Error.InvalidAddress
     const futex_phys_ptr = try data_iter.next() orelse
-        return Error.InvalidAddress;
+        return error.InvalidAddress;
 
     // the chunk always ends at page boundry and the address is aligned
     // so the acquired chunk should always be long enough and aligned

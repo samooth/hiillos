@@ -61,16 +61,14 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
         .buffer = &buffer,
     };
 
-    var iter = std.debug.StackIterator.init(
-        @returnAddress(),
-        @frameAddress(),
-    );
+    var addr_buf: [64]usize = undefined;
+    const addresses = abi.debug.captureStack(&addr_buf);
     abi.debug.printPanic(
         pmem.page_allocator,
         &writer,
         "kernel",
         msg,
-        &iter,
+        addresses,
         getSelfDwarf(),
         &source_files,
     ) catch {};

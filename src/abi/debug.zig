@@ -2,12 +2,37 @@ const std = @import("std");
 
 //
 
+/// Walks the x86_64 frame-pointer chain, filling `buffer` with return addresses.
+/// This is intentionally independent of `std.debug`/`std.Options.debug_io`, which
+/// are not available on this custom OS target. Only safe to call from a panic
+/// handler: it reads raw stack memory without validation.
+pub fn captureStack(buffer: []usize) []const usize {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch != .x86_64) return buffer[0..0];
+
+    var len: usize = 0;
+    var fp: usize = @frameAddress();
+    while (len < buffer.len and fp != 0 and fp % @alignOf(usize) == 0) {
+        const frame: [*]const usize = @ptrFromInt(fp);
+        const next_fp = frame[0];
+        const ret_addr = frame[1];
+        if (ret_addr != 0) {
+            buffer[len] = ret_addr;
+            len += 1;
+        }
+        // the chain must strictly grow upwards
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+    return buffer[0..len];
+}
+
 pub fn printPanic(
     allocator: std.mem.Allocator,
     writer: *std.Io.Writer,
     name: []const u8,
     msg: []const u8,
-    iter: *std.debug.StackIterator,
+    addresses: []const usize,
     dwarf_info: anyerror!std.debug.Dwarf,
     sources: []const SourceFile,
 ) !void {
@@ -15,14 +40,14 @@ pub fn printPanic(
 
     var dwarf = dwarf_info catch |err| {
         try writer.print("failed to open DWARF info: {}\n", .{err});
-        while (iter.next()) |r_addr| {
+        for (addresses) |r_addr| {
             try writer.print("  \x1B[90m0x{x:0>16}\x1B[0m\n", .{r_addr});
         }
         return;
     };
     defer dwarf.deinit(allocator);
 
-    while (iter.next()) |r_addr| {
+    for (addresses) |r_addr| {
         try printSourceAtAddress(
             allocator,
             writer,
@@ -40,15 +65,39 @@ pub fn printSourceAtAddress(
     address: usize,
     sources: []const SourceFile,
 ) !void {
-    const sym = debug_info.getSymbol(allocator, address) catch {
+    const builtin = @import("builtin");
+    const endian = builtin.cpu.arch.endian();
+
+    const compile_unit = std.debug.Dwarf.findCompileUnit(debug_info, endian, address) catch {
         try writer.print("\x1B[90m0x{x}\x1B[0m\n", .{address});
         return;
     };
-    defer if (sym.source_location) |loc| allocator.free(loc.file_name);
+
+    var text_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer text_arena_state.deinit();
+    const text_arena = text_arena_state.allocator();
+
+    const sym_name = std.debug.Dwarf.getSymbolName(debug_info, address) orelse "???";
+    const compile_unit_name = compile_unit.die.getAttrString(
+        debug_info,
+        endian,
+        std.dwarf.AT.name,
+        debug_info.section(.debug_str),
+        compile_unit,
+    ) catch "???";
+
+    const source_location: ?std.debug.SourceLocation = std.debug.Dwarf.getLineNumberInfo(
+        debug_info,
+        allocator,
+        text_arena,
+        endian,
+        compile_unit,
+        address,
+    ) catch null;
 
     try writer.print("\x1B[1m", .{});
 
-    if (sym.source_location) |*sl| {
+    if (source_location) |sl| {
         try writer.print(
             "{s}:{d}:{d}",
             .{ sl.file_name, sl.line, sl.column },
@@ -59,12 +108,10 @@ pub fn printSourceAtAddress(
 
     try writer.print(
         "\x1B[0m: \x1B[90m0x{x} in {s} ({s})\x1B[0m\n",
-        .{ address, sym.name, sym.compile_unit_name },
+        .{ address, sym_name, compile_unit_name },
     );
 
-    // std.debug.printSourceAtAddress(debug_info: *SelfInfo, out_stream: anytype, address: usize, tty_config: io.tty.Config)
-
-    const loc = sym.source_location orelse return;
+    const loc = source_location orelse return;
     const source_file = findSourceFile(loc.file_name, sources) orelse return;
 
     var source_line: []const u8 = "<out-of-bounds>";
@@ -89,10 +136,8 @@ pub fn findSourceFile(
         // b path is a full absolute path,
         // while a is relative to the git repo
 
-        var a = std.fs.path.componentIterator(s.path) catch
-            continue;
-        var b = std.fs.path.componentIterator(path) catch
-            continue;
+        var a = std.fs.path.componentIterator(s.path);
+        var b = std.fs.path.componentIterator(path);
 
         const a_last = a.last() orelse continue;
         const b_last = b.last() orelse continue;
@@ -123,7 +168,7 @@ pub fn getSelfDwarf(
 
     const header = try std.elf.Header.read(&elf);
 
-    var sections = std.debug.Dwarf.null_section_array;
+    var sections: std.debug.Dwarf.SectionArray = @splat(null);
 
     for (sectionsHeaders(elf_bin, header)) |shdr| {
         const name = getString(elf_bin, header, shdr.sh_name);
@@ -154,26 +199,14 @@ pub fn getSelfDwarf(
                 .data = getSectionData(elf_bin, shdr),
                 .owned = false,
             };
-        } else if (std.mem.eql(u8, name, ".eh_frame")) {
-            sections[@intFromEnum(std.debug.Dwarf.Section.Id.eh_frame)] = .{
-                .data = getSectionData(elf_bin, shdr),
-                .owned = false,
-            };
-        } else if (std.mem.eql(u8, name, ".eh_frame_hdr")) {
-            sections[@intFromEnum(std.debug.Dwarf.Section.Id.eh_frame_hdr)] = .{
-                .data = getSectionData(elf_bin, shdr),
-                .owned = false,
-            };
         }
     }
 
     var dwarf: std.debug.Dwarf = .{
-        .endian = .little,
         .sections = sections,
-        .is_macho = false,
     };
 
-    try dwarf.open(allocator);
+    try dwarf.open(allocator, .little);
     return dwarf;
 }
 

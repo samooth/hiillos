@@ -13,7 +13,7 @@ pub const Partition = struct {
 };
 
 pub fn writePartitionTable(
-    writer: *std.fs.File.Writer,
+    writer: *std.Io.File.Writer,
     partitions: []const Partition,
     sector_size: u64,
 ) !void {
