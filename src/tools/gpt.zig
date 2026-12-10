@@ -292,7 +292,12 @@ const Guid = extern struct {
     const nil: @This() = .{};
 
     fn add(self: @This(), n: u128) @This() {
-        return @bitCast(@as(u128, @bitCast(self)) +% n);
+        var bits: u128 = undefined;
+        @memcpy(std.mem.asBytes(&bits), std.mem.asBytes(&self));
+        bits +%= n;
+        var out: @This() = undefined;
+        @memcpy(std.mem.asBytes(&out), std.mem.asBytes(&bits));
+        return out;
     }
 
     fn parse(s: []const u8) !@This() {

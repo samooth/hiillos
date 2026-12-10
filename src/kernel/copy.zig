@@ -133,3 +133,70 @@ test {
     if (!std.mem.eql(u8, &b, "hello\x00\x00\x00"))
         return error.ExpectEqual3;
 }
+
+// On Zig 0.17 the kernel's compiler_rt has to be built for a target where SSE
+// is allowed (it cannot be built for the kernel's no-FPU target), so its
+// memcpy/memmove may clobber XMM registers. These strong definitions take
+// precedence (compiler_rt exports its versions as weak) and stay scalar.
+// Volatile accesses keep LLVM from re-vectorizing them or turning them back
+// into calls to themselves.
+comptime {
+    if (abi.util.is_0_17) {
+        @export(&memcpyImpl, .{ .name = "memcpy", .linkage = .strong });
+        @export(&memmoveImpl, .{ .name = "memmove", .linkage = .strong });
+        @export(&memsetImpl, .{ .name = "memset", .linkage = .strong });
+        @export(&memcmpImpl, .{ .name = "memcmp", .linkage = .strong });
+    }
+}
+
+fn memcpyImpl(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+    const d = dest.?;
+    const s = src.?;
+    var i: usize = 0;
+    while (i + @sizeOf(usize) <= len) : (i += @sizeOf(usize)) {
+        @as(*align(1) volatile usize, @ptrCast(d + i)).* =
+            @as(*align(1) const volatile usize, @ptrCast(s + i)).*;
+    }
+    while (i < len) : (i += 1) {
+        @as(*volatile u8, @ptrCast(&d[i])).* = @as(*const volatile u8, @ptrCast(&s[i])).*;
+    }
+    return dest;
+}
+
+fn memmoveImpl(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+    if (@intFromPtr(dest.?) <= @intFromPtr(src.?)) return memcpyImpl(dest, src, len);
+
+    const d = dest.?;
+    const s = src.?;
+    var i = len;
+    while (i > 0) {
+        i -= 1;
+        @as(*volatile u8, @ptrCast(&d[i])).* = @as(*const volatile u8, @ptrCast(&s[i])).*;
+    }
+    return dest;
+}
+
+fn memsetImpl(dest: ?[*]u8, value: u8, len: usize) callconv(.c) ?[*]u8 {
+    const d = dest.?;
+    var pattern: usize = 0;
+    for (0..@sizeOf(usize)) |_| pattern = (pattern << 8) | value;
+    var i: usize = 0;
+    while (i + @sizeOf(usize) <= len) : (i += @sizeOf(usize)) {
+        @as(*align(1) volatile usize, @ptrCast(d + i)).* = pattern;
+    }
+    while (i < len) : (i += 1) {
+        @as(*volatile u8, @ptrCast(&d[i])).* = value;
+    }
+    return dest;
+}
+
+fn memcmpImpl(lhs: ?[*]const u8, rhs: ?[*]const u8, len: usize) callconv(.c) i32 {
+    const a = lhs.?;
+    const b = rhs.?;
+    for (0..len) |i| {
+        const ca = @as(*const volatile u8, @ptrCast(&a[i])).*;
+        const cb = @as(*const volatile u8, @ptrCast(&b[i])).*;
+        if (ca != cb) return @as(i32, ca) - @as(i32, cb);
+    }
+    return 0;
+}

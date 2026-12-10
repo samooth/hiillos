@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const is_017 = @import("builtin").zig_version.minor >= 17;
+
 //
 
 const Opts = struct {
@@ -545,6 +547,7 @@ fn createKernelElf(
         // testkernel_elf_step.want_lto = false;
         testkernel_elf_step.pie = false;
         testkernel_elf_step.root_module.addImport("kernel", kernel_module);
+        addCompilerRtOverride(b, opts, testkernel_elf_step);
 
         b.installArtifact(testkernel_elf_step);
 
@@ -559,11 +562,42 @@ fn createKernelElf(
         kernel_elf_step.setLinkerScript(b.path("src/kernel/link/x86_64.ld"));
         // kernel_elf_step.want_lto = false;
         kernel_elf_step.pie = false;
+        addCompilerRtOverride(b, opts, kernel_elf_step);
 
         b.installArtifact(kernel_elf_step);
 
         return kernel_elf_step.getEmittedBin();
     }
+}
+
+/// Zig 0.17's compiler_rt cannot be built for the kernel target (`+soft_float`
+/// with SSE disabled): with `soft_float` it fails on `c_longdouble` extern
+/// compatibility, and without it `__negdf2` fails returning an SSE register.
+/// The kernel keeps its no-FPU target, but compiler_rt is built for a plain
+/// baseline target (SSE available) and linked in separately.
+fn addCompilerRtOverride(b: *std.Build, opts: *const Opts, exe: *std.Build.Step.Compile) void {
+    if (comptime !is_017) return;
+
+    exe.bundle_compiler_rt = false;
+
+    const crt_module = b.createModule(.{
+        .root_source_file = std.Build.LazyPath.zig_lib.path(b, "compiler_rt.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .x86_64,
+            .os_tag = .freestanding,
+            .abi = .none,
+        }),
+        .optimize = opts.optimize,
+        .code_model = .kernel,
+    });
+
+    const crt = b.addLibrary(.{
+        .name = "compiler_rt_017",
+        .root_module = crt_module,
+        .linkage = .static,
+    });
+
+    exe.root_module.linkLibrary(crt);
 }
 
 // create the embedded root.bin
