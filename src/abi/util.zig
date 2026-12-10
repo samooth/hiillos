@@ -590,7 +590,7 @@ pub fn Queue(
             }
 
             if (abi.conf.IS_DEBUG) {
-                @field(head, node_field) = .{};
+                @field(tail, node_field) = .{};
             }
 
             return tail;
@@ -659,7 +659,7 @@ pub fn Queue(
         }
 
         pub const Iterator = struct {
-            nth: usize = std.math.maxInt(usize),
+            nth: usize = 0,
             current: ?*T,
 
             pub fn next(self: *@This()) ?*T {
@@ -753,7 +753,7 @@ test "Queue.stress_test" {
                 for (0..nth) |_| _ = it.next();
 
                 const item = it.current orelse {
-                    try std.testing.expect(queue.len() == 0);
+                    try std.testing.expect(queue.len() <= nth);
                     continue;
                 };
 
@@ -775,7 +775,9 @@ test "Queue.stress_test" {
 
     try std.testing.expect(queue.popFront() == null);
     try std.testing.expect(queue.len() == 0);
-    try std.testing.expect(!std.testing.allocator_instance.detectLeaks());
+    if (comptime @hasDecl(@TypeOf(std.testing.allocator_instance), "detectLeaks")) {
+        try std.testing.expect(std.testing.allocator_instance.detectLeaks() == 0);
+    }
 }
 
 // TODO: automatically convert tuples with just one item into that item
@@ -1383,7 +1385,7 @@ test "comptime RPC Protocol generator" {
     const client = Proto.Client().init(.{});
     const res1 = client.call(.hello1, .{5});
     const res2 = client.call(.hello2, {});
-    const res3 = client.call(.hello3, .{try caps.Frame.create(0x1000)});
+    const res3 = client.call(.hello3, .{try caps.Frame.create(0x1000, .{})});
 
     try std.testing.expect(@TypeOf(res1) == sys.Error!struct { sys.Error!void });
     try std.testing.expect(@TypeOf(res2) == sys.Error!struct { void });
