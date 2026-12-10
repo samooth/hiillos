@@ -275,9 +275,7 @@ const Entry = extern struct {
     part_guid: Guid,
     lba_first: u64,
     lba_last: u64,
-    attribs: packed struct {
-        _: u64 = 0,
-    } = .{},
+    attribs: u64 = 0,
     name: [36]u16,
 };
 
