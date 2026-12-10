@@ -82,7 +82,7 @@ pub const Locals = struct {
     regs: ApicRegs = .{ .none = {} },
 
     interrupt_handlers: [irqs.avail_count]Handler =
-        [1]Handler{.{}} ** irqs.avail_count,
+        abi.util.repeat(Handler, irqs.avail_count, .{}),
 
     pub fn notify(self: *@This(), vector: u8) void {
         // log.debug("notify({})", .{vector});

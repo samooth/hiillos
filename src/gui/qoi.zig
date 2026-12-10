@@ -2,6 +2,14 @@ const std = @import("std");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
+/// Returns `[n]T` filled with `value`.
+/// Portable replacement for the `x ** n` array-repeat operator removed in Zig 0.17.
+fn repeat(comptime T: type, comptime n: usize, value: T) [n]T {
+    var items: [n]T = undefined;
+    for (&items) |*item| item.* = value;
+    return items;
+}
+
 //
 
 pub const Channels = enum(u8) {
@@ -108,7 +116,7 @@ pub fn encodeInto(
     if (raw.desc.width > max_pixels / raw.desc.height)
         return EncodeError.ImageTooBig;
 
-    var index: [64]Rgba = [1]Rgba{.{ .val = 0 }} ** 64;
+    var index: [64]Rgba = repeat(Rgba, 64, .{ .val = 0 });
     var prev: Rgba = .{ .rgba = .{} };
     var cur = prev;
     var run_length: u8 = 0;
@@ -222,7 +230,7 @@ pub fn decodeFrom(
     if (decoded_format != .auto and decoded_format != .rgb and decoded_format != .rgba)
         return DecodeError.InvalidFormat;
 
-    var index: [64]Rgba = [1]Rgba{.{ .val = 0 }} ** 64;
+    var index: [64]Rgba = repeat(Rgba, 64, .{ .val = 0 });
     var cur: Rgba = .{ .rgba = .{} };
     var run_length: u8 = 0;
     var end: bool = false;

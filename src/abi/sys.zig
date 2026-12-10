@@ -526,16 +526,30 @@ pub fn intToError(i: usize) Error {
     switch (err_enum) {
         _ => unreachable,
         inline else => |comptime_err_enum| {
-            inline for (@typeInfo(Error).error_set.?) |_err| {
-                const err = @field(Error, _err.name);
-                if (comptime strEqIgnoreCaseIgnoreUnderscore(
-                    @tagName(comptime_err_enum),
-                    @errorName(err),
-                )) {
-                    return err;
+            if (comptime abi.util.is_0_17) {
+                inline for (@typeInfo(Error).error_set.error_names.?) |err_name| {
+                    const err = @field(Error, err_name);
+                    if (comptime strEqIgnoreCaseIgnoreUnderscore(
+                        @tagName(comptime_err_enum),
+                        @errorName(err),
+                    )) {
+                        return err;
+                    }
+                } else {
+                    @compileError("unmatched " ++ @tagName(comptime_err_enum));
                 }
             } else {
-                @compileError("unmatched " ++ @tagName(comptime_err_enum));
+                inline for (@typeInfo(Error).error_set.?) |_err| {
+                    const err = @field(Error, _err.name);
+                    if (comptime strEqIgnoreCaseIgnoreUnderscore(
+                        @tagName(comptime_err_enum),
+                        @errorName(err),
+                    )) {
+                        return err;
+                    }
+                } else {
+                    @compileError("unmatched " ++ @tagName(comptime_err_enum));
+                }
             }
         },
     }
@@ -993,13 +1007,13 @@ pub fn receiverRecv(recv: u32) Error!Message {
         &msg_regs.arg4,
     });
 
-    return @bitCast(msg_regs);
+    return abi.util.bitCast(Message, msg_regs);
 }
 
 pub fn receiverReply(recv: u32, msg: Message) Error!void {
     var _msg = msg;
     _msg.cap_or_stamp = recv;
-    const msg_regs = @as(PackedMessage, @bitCast(_msg));
+    const msg_regs = abi.util.bitCast(PackedMessage, _msg);
 
     _ = try syscall(.receiver_reply, msg_regs, .{});
 }
@@ -1007,7 +1021,7 @@ pub fn receiverReply(recv: u32, msg: Message) Error!void {
 pub fn receiverReplyRecv(recv: u32, msg: Message) Error!Message {
     var _msg = msg;
     _msg.cap_or_stamp = recv;
-    var msg_regs = @as(PackedMessage, @bitCast(_msg));
+    var msg_regs = abi.util.bitCast(PackedMessage, _msg);
 
     _ = try syscall(.receiver_reply_recv, msg_regs, .{
         &msg_regs.cap_or_stamp_and_extra,
@@ -1018,7 +1032,7 @@ pub fn receiverReplyRecv(recv: u32, msg: Message) Error!Message {
         &msg_regs.arg4,
     });
 
-    return @bitCast(msg_regs);
+    return abi.util.bitCast(Message, msg_regs);
 }
 
 pub fn replyCreate() Error!u32 {
@@ -1028,7 +1042,7 @@ pub fn replyCreate() Error!u32 {
 pub fn replyReply(reply: u32, msg: Message) Error!void {
     var _msg = msg;
     _msg.cap_or_stamp = reply;
-    const msg_regs = @as(PackedMessage, @bitCast(_msg));
+    const msg_regs = abi.util.bitCast(PackedMessage, _msg);
 
     _ = try syscall(
         .reply_reply,
@@ -1044,14 +1058,14 @@ pub fn senderStamp(send: u32, stamp: u32) Error!u32 {
 pub fn senderSend(send: u32, msg: Message) Error!void {
     var _msg = msg;
     _msg.cap_or_stamp = send;
-    const msg_regs = @as(PackedMessage, @bitCast(_msg));
+    const msg_regs = abi.util.bitCast(PackedMessage, _msg);
     _ = try syscall(.sender_send, msg_regs, .{});
 }
 
 pub fn senderCall(send: u32, msg: Message) Error!Message {
     var _msg = msg;
     _msg.cap_or_stamp = send;
-    var msg_regs = @as(PackedMessage, @bitCast(_msg));
+    var msg_regs = abi.util.bitCast(PackedMessage, _msg);
 
     _ = try syscall(.sender_call, msg_regs, .{
         &msg_regs.cap_or_stamp_and_extra,
@@ -1062,7 +1076,7 @@ pub fn senderCall(send: u32, msg: Message) Error!Message {
         &msg_regs.arg4,
     });
 
-    return @bitCast(msg_regs);
+    return abi.util.bitCast(Message, msg_regs);
 }
 
 pub fn notifyCreate() Error!u32 {
@@ -1317,14 +1331,14 @@ pub fn syscall(id: Id, input: anytype, output: anytype) Error!usize {
     const Input = @TypeOf(input);
     const Output = @TypeOf(output);
 
-    const ic = @typeInfo(Input).@"struct".fields.len;
-    const oc = @typeInfo(Output).@"struct".fields.len;
+    const ic = comptime abi.util.fieldCount(@typeInfo(Input).@"struct");
+    const oc = comptime abi.util.fieldCount(@typeInfo(Output).@"struct");
 
     var in: [ic]usize = undefined;
     var out: [oc]usize = undefined;
 
-    inline for (@typeInfo(Input).@"struct".fields, 0..) |field, i| {
-        in[i] = @field(input, field.name);
+    inline for (0..ic) |i| {
+        in[i] = @field(input, abi.util.fieldName(@typeInfo(Input).@"struct", i));
     }
 
     const res = @import("syscall").invokeSyscall(
@@ -1335,9 +1349,10 @@ pub fn syscall(id: Id, input: anytype, output: anytype) Error!usize {
         &out,
     );
 
-    inline for (@typeInfo(Output).@"struct".fields, 0..) |field, i| {
-        std.debug.assert(@typeInfo(field.type) == .pointer);
-        @field(output, field.name).* = out[i];
+    inline for (0..oc) |i| {
+        const field_type = abi.util.fieldType(@typeInfo(Output).@"struct", i);
+        std.debug.assert(@typeInfo(field_type) == .pointer);
+        @field(output, abi.util.fieldName(@typeInfo(Output).@"struct", i)).* = out[i];
     }
 
     return decode(res);

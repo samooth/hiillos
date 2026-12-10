@@ -218,7 +218,7 @@ pub const Rect = struct {
 
             const ch_image = ch_rect.asAabb().subimage(image) orelse continue;
             if (ch_image.width < ch_width or ch_image.height < 16) continue;
-            ch_image.fillGlyph(glyph, @bitCast(fg), @bitCast(bg));
+            ch_image.fillGlyph(glyph, abi.util.bitCast(u32, fg), abi.util.bitCast(u32, bg));
         }
     }
 };
@@ -350,7 +350,7 @@ pub const Aabb = struct {
         col: abi.util.Colour,
     ) void {
         const selection = self.subimage(image) orelse return;
-        selection.fill(@bitCast(col));
+        selection.fill(abi.util.bitCast(u32, col));
     }
 
     pub fn drawHollow(

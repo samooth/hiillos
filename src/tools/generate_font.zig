@@ -148,12 +148,18 @@ pub const Parser = struct {
             return error.UnexpectedEof;
         }
 
-        const fields = @typeInfo(T).@"struct".fields;
+        const struct_info = @typeInfo(T).@"struct";
 
         var instance: T = undefined;
 
-        inline for (fields) |field| {
-            @field(instance, field.name) = try self.read(field.type);
+        if (comptime @hasField(@TypeOf(struct_info), "fields")) {
+            inline for (struct_info.fields) |field| {
+                @field(instance, field.name) = try self.read(field.type);
+            }
+        } else {
+            inline for (struct_info.field_names, struct_info.field_types) |field_name, field_type| {
+                @field(instance, field_name) = try self.read(field_type);
+            }
         }
 
         return instance;

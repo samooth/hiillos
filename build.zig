@@ -22,6 +22,12 @@ const Opts = struct {
     fb_log: bool,
 };
 
+fn isReleaseSmall(mode: anytype) bool {
+    // optimize mode variants were renamed in Zig 0.17 (ReleaseSmall -> small)
+    const name = @tagName(mode);
+    return std.mem.eql(u8, name, "ReleaseSmall") or std.mem.eql(u8, name, "small");
+}
+
 fn options(b: *std.Build) Opts {
     const Feature = std.Target.x86.Feature;
 
@@ -349,12 +355,9 @@ fn createInitfsTarZstProcesses(
     rbtree: *std.Build.Module,
     initfs: *std.Build.Step.WriteFile,
 ) !void {
-    const userspace_src_dir_path = b.path("src/userspace")
-        .getPath3(b, null);
-
-    var userspace_src_dir = try userspace_src_dir_path.openDir(
+    var userspace_src_dir = try std.Io.Dir.cwd().openDir(
         b.graph.io,
-        "",
+        "src/userspace",
         .{ .iterate = true },
     );
     defer userspace_src_dir.close(b.graph.io);
@@ -422,9 +425,7 @@ fn createInitfsTarZstAssets(
     b: *std.Build,
     initfs: *std.Build.Step.WriteFile,
 ) !void {
-    const asset_dir_path = b.path("asset").getPath3(b, null);
-
-    var asset_dir = try asset_dir_path.openDir(b.graph.io, "", .{ .iterate = true });
+    var asset_dir = try std.Io.Dir.cwd().openDir(b.graph.io, "asset", .{ .iterate = true });
     defer asset_dir.close(b.graph.io);
 
     var walker = try asset_dir.walk(b.allocator);
@@ -441,9 +442,7 @@ fn createInitfsTarZstAssets(
 }
 
 fn appendSources(b: *std.Build, writer: anytype, sub_path: []const u8) !void {
-    const dir_path = b.path(sub_path).getPath3(b, null);
-
-    var dir = try dir_path.openDir(b.graph.io, "", .{ .iterate = true });
+    var dir = try std.Io.Dir.cwd().openDir(b.graph.io, sub_path, .{ .iterate = true });
     defer dir.close(b.graph.io);
 
     var walker = try dir.walk(b.allocator);
@@ -509,7 +508,7 @@ fn createKernelElf(
         .target = opts.kernel_target,
         .optimize = opts.optimize,
         .code_model = .kernel,
-        .strip = opts.optimize == .ReleaseSmall,
+        .strip = isReleaseSmall(opts.optimize),
         .imports = &.{
             .{
                 .name = "abi",
@@ -579,16 +578,17 @@ fn createRootBin(
             .root_source_file = b.path("src/userspace/root/main.zig"),
             .target = opts.user_target,
             .optimize = opts.optimize_root,
-            .strip = opts.optimize == .ReleaseSmall,
+            .strip = isReleaseSmall(opts.optimize),
         }),
         .use_llvm = true,
     });
     root_elf_step.root_module.addImport("abi", abi);
     root_elf_step.setLinkerScript(b.path("src/userspace/root/link.ld"));
 
-    const root_bin_step = b.addObjCopy(root_elf_step.getEmittedBin(), .{
-        .format = .bin,
-    });
+    const root_bin_step = b.addObjCopy(root_elf_step.getEmittedBin(), if (@hasDecl(std.Build.Step.ObjCopy, "RawFormat"))
+        .{ .format = std.Build.Step.ObjCopy.RawFormat.bin }
+    else
+        .{ .format = std.Build.Step.ObjCopy.Format.binary });
     root_bin_step.step.dependOn(&root_elf_step.step);
 
     b.installArtifact(root_elf_step);

@@ -102,7 +102,7 @@ pub const X86IoPortAllocator = struct {
 // 0=free 1=used
 const port_bitmap_len = 0x300 / 8;
 var port_bitmap: [port_bitmap_len]std.atomic.Value(u8) = b: {
-    var bitmap: [port_bitmap_len]std.atomic.Value(u8) = .{std.atomic.Value(u8).init(0xFF)} ** port_bitmap_len;
+    var bitmap: [port_bitmap_len]std.atomic.Value(u8) = abi.util.repeat(std.atomic.Value(u8), port_bitmap_len, std.atomic.Value(u8).init(0xFF));
 
     // https://wiki.osdev.org/I/O_Ports
 

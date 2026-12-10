@@ -189,7 +189,7 @@ fn drawFrame(fb: *const FbInfo, mid_x: usize, mid_y: usize, millis: f32) void {
 fn dim(fb: *const FbInfo) void {
     for (0..FbInfo.height) |y| {
         for (0..FbInfo.width) |x| {
-            var col: Pixel = @bitCast(fb.buffer[x + y * FbInfo.width]);
+            var col: Pixel = abi.util.bitCast(Pixel, fb.buffer[x + y * FbInfo.width]);
             if (dark_mode) {
                 col.r = @max(col.r, trail) - trail;
                 col.g = @max(col.g, trail) - trail;
@@ -199,7 +199,7 @@ fn dim(fb: *const FbInfo) void {
                 col.g = @min(col.g, 255 - trail) + trail;
                 col.b = @min(col.b, 255 - trail) + trail;
             }
-            fb.buffer[x + y * FbInfo.width] = @bitCast(col);
+            fb.buffer[x + y * FbInfo.width] = abi.util.bitCast(u32, col);
         }
     }
 }
@@ -212,7 +212,7 @@ fn blit(fb: *const FbInfo, mid_x: usize, mid_y: usize) void {
             var avg_b: u16 = 0;
             inline for (0..msaa) |msaa_y| {
                 inline for (0..msaa) |msaa_x| {
-                    const px: Pixel = @bitCast(
+                    const px: Pixel = abi.util.bitCast(Pixel, 
                         fb.buffer[(x * msaa + msaa_x) + (y * msaa + msaa_y) * FbInfo.width],
                     );
                     avg_r += px.r;
@@ -233,7 +233,7 @@ fn blit(fb: *const FbInfo, mid_x: usize, mid_y: usize) void {
             const target_x = x + mid_x - FbInfo.width / 2 / msaa;
             const target_y = y + mid_y - FbInfo.height / 2 / msaa;
             fb.fb[target_x + target_y * fb.fb_pitch] =
-                @bitCast(multisampled);
+                abi.util.bitCast(u32, multisampled);
         }
     }
 }
