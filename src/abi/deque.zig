@@ -343,10 +343,16 @@ test "dumb fuzz against ArrayList oracle" {
     var prng = std.Random.DefaultPrng.init(testing.random_seed);
     prng.random().bytes(input);
 
-    try fuzzAgainstArrayList({}, input);
+    try checkAgainstArrayList(input);
 }
 
-fn fuzzAgainstArrayList(_: void, input: []const u8) anyerror!void {
+fn fuzzAgainstArrayList(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [1024]u8 = undefined;
+    const input_len = smith.sliceWithHash(&input_buf, smith.value(u32));
+    return checkAgainstArrayList(input_buf[0..input_len]);
+}
+
+fn checkAgainstArrayList(input: []const u8) anyerror!void {
     const testing = std.testing;
     const gpa = testing.allocator;
 
@@ -404,7 +410,7 @@ fn fuzzAgainstArrayList(_: void, input: []const u8) anyerror!void {
             },
             .max => unreachable,
         }
-        try testing.expectEqual(l.getLastOrNull(), q.back());
+        try testing.expectEqual(if (l.items.len > 0) l.items[l.items.len - 1] else null, q.back());
         try testing.expectEqual(
             if (l.items.len > 0) l.items[0] else null,
             q.front(),

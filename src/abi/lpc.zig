@@ -622,7 +622,10 @@ test {
     };
 
     try std.testing.fuzz({}, struct {
-        fn testOne(_: void, input: []const u8) anyerror!void {
+        fn testOne(_: void, smith: *std.testing.Smith) anyerror!void {
+            var input_buf: [@sizeOf(T)]u8 = undefined;
+            const len = smith.sliceWithHash(&input_buf, smith.value(u32));
+            const input = input_buf[0..len];
             var input_val: T = .{};
             std.mem.copyForwards(
                 u8,

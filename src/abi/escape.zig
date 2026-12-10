@@ -352,16 +352,18 @@ pub const Control = union(enum) {
 test "simple cursor_right decode" {
     const input: []const u8 = "\x1b[4C";
     var input_stream = std.Io.Reader.fixed(input);
-    var output = Parser.init(input_stream.reader());
+    var output = Parser.init(&input_stream);
 
     try std.testing.expect((try output.next()).?.cursor_right == 4);
 }
 
 test "escape fuzz" {
     try std.testing.fuzz({}, struct {
-        fn testOne(_: void, input: []const u8) anyerror!void {
-            var input_stream = std.Io.Reader.fixed(input);
-            var output = Parser.init(input_stream.reader());
+        fn testOne(_: void, smith: *std.testing.Smith) anyerror!void {
+            var input_buf: [256]u8 = undefined;
+            const len = smith.sliceWithHash(&input_buf, smith.value(u32));
+            var input_stream = std.Io.Reader.fixed(input_buf[0..len]);
+            var output = Parser.init(&input_stream);
 
             while (try output.next()) |tok| {
                 _ = tok;
