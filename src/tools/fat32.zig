@@ -510,7 +510,7 @@ fn writeDirEntry(
     file_size: ?u32,
 ) !u5 {
     var entry: DirEntry = .{
-        .attibs = .{ .subdir = file_size == null },
+        .attibs = if (file_size == null) 0x10 else 0,
         .first_cluster_high = @truncate(cluster >> 16),
         .first_cluster_low = @truncate(cluster),
         .file_size = file_size orelse 0,
@@ -520,29 +520,21 @@ fn writeDirEntry(
     return lfn_entries + 1;
 }
 
-fn writeBootRecord(
-    writer: *std.Io.Writer,
-    info: Info,
-) !void {
-    const total_sectors_u16_or_null = std.math.cast(u16, info.total_sectors);
-    const total_sectors_u32_or_null = std.math.cast(u32, info.total_sectors);
-
-    // std.debug.print("info={any}\n", .{info});
-
+fn writeBootRecord(writer: *std.Io.Writer, info: Info) !void {
+    const total_sectors_u16: u16 = std.math.cast(u16, info.total_sectors) orelse 0;
+    const total_sectors_u32: u32 = std.math.cast(u32, info.total_sectors) orelse 0;
     try writer.writeStruct(BootRecord{
         .bpb = .{
             .bytes_per_sector = info.sector_size,
             .sectors_per_cluster = info.sectors_per_cluster,
-            .total_sectors_or_zero = total_sectors_u16_or_null orelse 0,
-            .total_sectors = total_sectors_u32_or_null orelse 0,
+            .total_sectors_or_zero = total_sectors_u16,
+            .total_sectors = total_sectors_u32,
         },
         .ext = .{
             .sectors_per_fat = info.fat_table_sectors,
             .fs_info_sector = @intCast(info.fs_info_sector),
         },
     }, .little);
-    const pad = info.sector_size - @sizeOf(BootRecord);
-    _ = try writer.splatByteAll('\x00', pad);
 }
 
 fn writeFsInfo(
@@ -617,21 +609,12 @@ const FsInfo = extern struct {
 const DirEntry = extern struct {
     short_name: [8]u8 = @splat(' '),
     short_ext: [3]u8 = @splat(' '),
-    attibs: packed struct {
-        read_only: bool = false,
-        hidden: bool = false,
-        system: bool = false,
-        volume_label: bool = false,
-        subdir: bool = false,
-        archive: bool = false,
-        device: bool = false,
-        _: bool = false,
-    } = .{},
+    attibs: u8 = 0,
     extra_attribs: u8 = 0,
     _: u8 = 0,
-    created_time: Time = .{},
-    created_date: Date = .{},
-    access_date: Date = .{},
+    created_time: u16 = 0,
+    created_date: u16 = 0,
+    access_date: u16 = 0,
     // access: packed struct {
     //     owner_delete_restrict: bool = 0,
     //     owner_execute_restrict: bool = 0,
@@ -648,8 +631,8 @@ const DirEntry = extern struct {
     //     _: u4 = 0,
     // } = .{},
     first_cluster_high: u16,
-    modified_time: Time = .{},
-    modified_date: Date = .{},
+    modified_time: u16 = 0,
+    modified_date: u16 = 0,
     first_cluster_low: u16,
     file_size: u32,
 
@@ -709,10 +692,8 @@ const DirEntry = extern struct {
             next_len = 13;
 
             var entry: LongFileNameEntry = .{
-                .sequence = .{
-                    .number = i,
-                    .last_logical = i == lfn_entries,
-                },
+                .sequence = @as(u8, i) |
+                    (@as(u8, @intFromBool(i == lfn_entries)) << 6),
                 .dos_name_checksum = checksum,
             };
             entry.setupName(part);
@@ -728,12 +709,7 @@ const DirEntry = extern struct {
 };
 
 const LongFileNameEntry = extern struct {
-    sequence: packed struct {
-        number: u5,
-        _0: bool = false,
-        last_logical: bool,
-        _1: bool = false,
-    },
+    sequence: u8,
     name0: [5]u16 align(1) = @splat(0),
     attribs: u8 = 0x0f,
     ty: u8 = 0,
