@@ -364,8 +364,9 @@ pub const Thread = struct {
         defer self.lock.unlock();
 
         var regs: abi.sys.ThreadRegs = undefined;
-        inline for (@typeInfo(abi.sys.ThreadRegs).@"struct".fields) |field| {
-            @field(regs, field.name) = @field(self.trap, field.name);
+        inline for (0..comptime abi.util.fieldCount(@typeInfo(abi.sys.ThreadRegs).@"struct")) |i| {
+            const name = comptime abi.util.fieldName(@typeInfo(abi.sys.ThreadRegs).@"struct", i);
+            @field(regs, name) = @field(self.trap, name);
         }
         return regs;
     }
@@ -377,8 +378,9 @@ pub const Thread = struct {
 
         // only iretq preserves rcx and r11
         self.trap.return_mode = .iretq;
-        inline for (@typeInfo(abi.sys.ThreadRegs).@"struct".fields) |field| {
-            @field(self.trap, field.name) = @field(regs, field.name);
+        inline for (0..comptime abi.util.fieldCount(@typeInfo(abi.sys.ThreadRegs).@"struct")) |i| {
+            const name = comptime abi.util.fieldName(@typeInfo(abi.sys.ThreadRegs).@"struct", i);
+            @field(self.trap, name) = @field(regs, name);
         }
     }
 
