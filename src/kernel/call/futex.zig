@@ -119,7 +119,10 @@ fn physAddr(
     futex_ptr: addr.Virt,
 ) error{ InvalidAddress, Retry }!T {
     const pointer = @typeInfo(T).pointer;
-    const is_write = !pointer.is_const;
+    const is_write = if (comptime @hasField(@TypeOf(pointer), "attrs"))
+        !pointer.attrs.@"const"
+    else
+        !pointer.is_const;
     const size = @sizeOf(pointer.child);
     comptime std.debug.assert(size == @alignOf(pointer.child));
 

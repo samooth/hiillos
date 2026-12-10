@@ -1714,7 +1714,7 @@ pub const TrapRegs = extern struct {
     }
 
     pub fn readMessage(self: *const @This()) abi.sys.Message {
-        return @bitCast([6]u64{
+        return abi.util.bitCast(abi.sys.Message, [6]u64{
             self.arg0,
             self.arg1,
             self.arg2,
@@ -1725,7 +1725,7 @@ pub const TrapRegs = extern struct {
     }
 
     pub fn writeMessage(self: *@This(), msg: abi.sys.Message) void {
-        const regs: [6]u64 = @bitCast(msg);
+        const regs: [6]u64 = abi.util.bitCast([6]u64, msg);
         self.arg0 = regs[0];
         self.arg1 = regs[1];
         self.arg2 = regs[2];

@@ -168,9 +168,17 @@ pub const SdtType = enum {
     fn fromSignature(signature: [4]u8) @This() {
         const this = @typeInfo(@This()).@"enum";
 
-        inline for (this.fields) |f| {
-            if (strToU32(f.name) == signToU32(signature)) {
-                return @enumFromInt(f.value);
+        if (comptime @hasField(@TypeOf(this), "fields")) {
+            inline for (this.fields) |f| {
+                if (strToU32(f.name) == signToU32(signature)) {
+                    return @enumFromInt(f.value);
+                }
+            }
+        } else {
+            inline for (this.field_names, this.field_values) |name, value| {
+                if (strToU32(name) == signToU32(signature)) {
+                    return @enumFromInt(value);
+                }
             }
         }
 
