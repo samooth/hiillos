@@ -36,6 +36,7 @@ pub const ROOT_EXE = 0x200_0000;
 pub const std_options: std.Options = .{
     .logFn = logFn,
     .log_level = if (@hasDecl(root, "log_level")) root.log_level else .debug,
+    .page_size_max = 0x1000,
 };
 
 fn logFn(comptime message_level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime format: []const u8, args: anytype) void {
@@ -57,16 +58,14 @@ pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
     var log = UnifiedLog.init(&buffer);
     const writer = &log.interface;
 
-    var iter = std.debug.StackIterator.init(
-        @returnAddress(),
-        @frameAddress(),
-    );
+    var addr_buf: [64]usize = undefined;
+    const addresses = debug.captureStack(&addr_buf);
     debug.printPanic(
         mem.slab_allocator,
         writer,
         name,
         msg,
-        &iter,
+        addresses,
         getSelfDwarf(),
         &.{},
     ) catch {};
@@ -366,9 +365,9 @@ pub fn unilog(comptime fmt: []const u8, args: anytype) void {
 }
 
 pub const UnifiedLog = struct {
-    interface: std.io.Writer,
+    interface: std.Io.Writer,
 
-    const vtable: std.io.Writer.VTable = .{
+    const vtable: std.Io.Writer.VTable = .{
         .drain = drain,
     };
 
@@ -691,7 +690,7 @@ pub const Stat = extern struct {
     uid: u64,
     gid: u64,
     size: u64,
-    mode: Mode,
+    mode: u32,
 };
 
 pub const Mode = packed struct {

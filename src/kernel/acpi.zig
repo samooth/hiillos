@@ -25,9 +25,9 @@ pub fn init() !void {
     };
 
     const rsdp: *const Rsdp = if (rsdp_resp.revision >= 3)
-        @ptrFromInt(rsdp_resp.address.toHhdm().raw)
+        @ptrFromInt((addr.Phys{ .raw = rsdp_resp.address }).toHhdm().raw)
     else
-        @ptrFromInt(rsdp_resp.address.raw);
+        @ptrFromInt(rsdp_resp.address);
     // log.debug("RSDP={*}", .{rsdp});
     if (!isChecksumValid(Rsdp, rsdp)) {
         return error.InvalidRsdpChecksum;
@@ -51,7 +51,7 @@ pub fn bootInfoInstallMcfg(boot_info: *caps.Frame, thread: *caps.Thread) !void {
 
     var it = @as(*const Mcfg, @ptrCast(mcfg_table)).iterator();
     if (it.next()) |entry| {
-        const mcfg_obj = try caps.Frame.initPhysical(entry.base_addr, 0x10000000);
+        const mcfg_obj = try caps.Frame.initPhysical(addr.Phys{ .raw = entry.base_addr }, 0x10000000);
         const mcfg_info_obj = try caps.Frame.init(@sizeOf(abi.FramebufferInfoFrame), .{});
 
         try mcfg_info_obj.initialWrite(0, std.mem.asBytes(&abi.McfgInfoFrame{
@@ -374,7 +374,7 @@ pub const Mcfg = extern struct {
     };
 
     pub const Entry = extern struct {
-        base_addr: addr.Phys align(1),
+        base_addr: usize align(1),
         pci_segment_group: u16 align(1),
         start_pci_bus: u8 align(1),
         end_pci_bus: u8 align(1),

@@ -82,18 +82,17 @@ pub fn main() !void {
 
     // enable HPET
     hpet_regs = @ptrFromInt(hpet_addr);
-    timer_count = @as(*volatile Caps, &hpet_regs.?.caps_and_id).*.n_timers_minus_one + 1;
+    timer_count = @as(Caps, @bitCast(hpet_regs.?.caps_and_id)).n_timers_minus_one + 1;
 
-    const config = @as(*volatile Config, &hpet_regs.?.config);
-    var tmp = config.*;
+    var tmp = hpet_regs.?.getConfig();
     tmp.enable_config = 1;
-    config.* = tmp;
+    hpet_regs.?.setConfig(tmp);
 
     // set up the interrupts
     for (0..timer_count) |timer_idx| {
         const timer = hpet_regs.?.timer(timer_idx);
 
-        var conf = @as(*volatile TimerNConfigAndCaps, &timer.config_and_caps).*;
+        var conf: TimerNConfigAndCaps = @bitCast(timer.config_and_caps);
         for (3..24) |irq_idx| {
             if (conf.int_route_cap & (@as(u32, 1) << @as(u5, @truncate(irq_idx))) == 0) continue;
 
@@ -126,7 +125,7 @@ pub fn main() !void {
         } else {
             log.err("cannot use timer {} interrupts: 0b{b} {}", .{ timer_idx, conf.int_route_cap, conf });
         }
-        @as(*volatile TimerNConfigAndCaps, &timer.config_and_caps).* = conf;
+        timer.config_and_caps = @bitCast(@as(u64, @bitCast(conf)));
     }
 
     var ctx: Context = .{};
@@ -211,7 +210,7 @@ fn hpetThreadMain(irq: caps.X86Irq, notify: caps.Notify) !void {
             }
 
             // wake up every waiter that has its deadline completed
-            while (timer.deadlines.removeOrNull()) |next| {
+            while (timer.deadlines.pop()) |next| {
                 if (next.deadline <= main_counter) {
                     // wake it up if its ready
                     next.reply.reply(.{}) catch |err| {
@@ -289,7 +288,7 @@ pub fn sleepDeadline(reply: caps.Reply, timestamp_nanos: u128) void {
             new = timer_current;
         }
 
-        timer.deadlines.add(new) catch |err| {
+        timer.deadlines.push(abi.mem.slab_allocator, new) catch |err| {
             log.err("lost track of timers: {}", .{err});
         };
     } else {
@@ -302,7 +301,7 @@ fn verify() void {
     for (timers[0..]) |*timer| timer.lock.lock();
     defer for (timers[0..]) |*timer| timer.lock.unlock();
 
-    var a: std.ArrayList(u32) = .{};
+    var a: std.ArrayList(u32) = .empty;
     defer a.deinit(abi.mem.slab_allocator);
 
     for (timers[0..]) |*timer| {
@@ -339,7 +338,7 @@ const Timer = struct {
         fn inner(_: void, a: Deadline, b: Deadline) std.math.Order {
             return std.math.order(a.deadline, b.deadline);
         }
-    }.inner) = .init(abi.mem.slab_allocator, {}),
+    }.inner) = .initContext({}),
     usable: bool = false,
 
     fn count(self: *@This()) u64 {
@@ -362,20 +361,28 @@ const Flags = packed struct {
 };
 
 const HpetRegs = extern struct {
-    caps_and_id: Caps,
+    caps_and_id: u64,
     pad0: u64,
-    config: Config,
+    config: u64,
     pad1: u64,
-    interrupt_status: InterruptStatus,
+    interrupt_status: u64,
     pad2: [25]u64,
     main_counter_value: u64,
+
+    fn getConfig(self: *volatile @This()) Config {
+        return @bitCast(self.config);
+    }
+
+    fn setConfig(self: *volatile @This(), config: Config) void {
+        self.config = @bitCast(@as(u64, @bitCast(config)));
+    }
 
     fn readMainCounter(self: *volatile @This()) u64 {
         return @as(*volatile u64, &self.main_counter_value).*;
     }
 
     fn readSpeed(self: *volatile @This()) u32 {
-        return @as(*volatile u32, &self.caps_and_id.counter_period_femtoseconds).*;
+        return @as(Caps, @bitCast(self.caps_and_id)).counter_period_femtoseconds;
     }
 
     fn timer(self: *volatile @This(), n: usize) *volatile TimerRegs {
@@ -385,7 +392,7 @@ const HpetRegs = extern struct {
 };
 
 const TimerRegs = extern struct {
-    config_and_caps: TimerNConfigAndCaps,
+    config_and_caps: u64,
     comparator_value: u64,
     // fsb_interrupt_route: FsbInterruptRoute,
 };

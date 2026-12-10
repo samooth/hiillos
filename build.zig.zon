@@ -4,7 +4,7 @@
     .dependencies = .{
         .limine = .{
             .url = "https://github.com/limine-bootloader/limine/archive/refs/tags/v8.3.2-binary.tar.gz",
-            .hash = "1220691d9f8b2dfbc5e2727e3400d983b88db37ad7b2468735932ec12b37d304c90e",
+            .hash = "N-V-__8AAFFzRwBpHZ-LLfvF4nJ-NADZg7iNs3rXskaHNZMu",
         },
         .qoi = .{
             .url = "git+https://github.com/xor-bits/qoi.git#ef6a688fbeb294e36c9088286ebefc1b27d7ab71",

@@ -25,17 +25,13 @@ pub fn init(hpet: *const Hpet) !void {
 
     const regs: *volatile HpetRegs = @ptrFromInt(addr.physPageToVirt(hpet_frame.?.chunks[0]));
 
-    const config = &regs.config;
-    comptime {
-        std.debug.assert(@typeInfo(@TypeOf(config)).pointer.is_volatile);
-    }
-    var tmp = config.*;
+    var tmp = regs.getConfig();
     tmp.enable_config = 1;
-    config.* = tmp;
+    regs.setConfig(tmp);
 
     hpet_once.complete();
 
-    log.info("HPET speed: 1ms = {d} ticks", .{1_000_000_000_000 / @as(u64, regs.caps_and_id.counter_period_femtoseconds)});
+    log.info("HPET speed: 1ms = {d} ticks", .{1_000_000_000_000 / @as(u64, regs.getCaps().counter_period_femtoseconds)});
 }
 
 // TODO: something useful could be done while waiting
@@ -43,7 +39,7 @@ pub fn init(hpet: *const Hpet) !void {
 pub fn hpetSpinWait(micros: u32, just_before: anytype) void {
     const regs: *volatile HpetRegs = @ptrFromInt(addr.physPageToVirt(hpet_frame.?.chunks[0]));
 
-    const ticks = (@as(u64, micros) * 1_000_000_000) / regs.caps_and_id.counter_period_femtoseconds;
+    const ticks = (@as(u64, micros) * 1_000_000_000) / regs.getCaps().counter_period_femtoseconds;
 
     just_before.run();
     const deadline = regs.main_counter_value +% ticks;
@@ -67,7 +63,7 @@ pub var hpet_frame: ?*caps.Frame = null;
 
 const Hpet = extern struct {
     header: acpi.SdtHeader align(1),
-    flags: Flags align(1),
+    flags: u8 align(1),
     hardware_rev_id: u8 align(1),
     pci_vendor_id: u16 align(1),
     address_space_id: u8 align(1),
@@ -88,13 +84,25 @@ const Flags = packed struct {
 };
 
 const HpetRegs = extern struct {
-    caps_and_id: Caps,
+    caps_and_id: u64,
     pad0: u64,
-    config: Config,
+    config: u64,
     pad1: u64,
     interrupt_status: u64,
     pad2: [25]u64,
     main_counter_value: u64,
+
+    fn getCaps(self: *volatile @This()) Caps {
+        return @bitCast(self.caps_and_id);
+    }
+
+    fn getConfig(self: *volatile @This()) Config {
+        return @bitCast(self.config);
+    }
+
+    fn setConfig(self: *volatile @This(), config: Config) void {
+        self.config = @bitCast(@as(u64, @bitCast(config)));
+    }
 };
 
 const Caps = packed struct {

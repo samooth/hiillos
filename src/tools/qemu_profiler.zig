@@ -2,7 +2,7 @@ const std = @import("std");
 
 //
 
-pub var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+pub var gpa = std.heap.DebugAllocator(.{}){};
 
 pub fn main() !void {
     const args = try std.process.argsAlloc(gpa.allocator()); // leak the args so that the threads can use it
@@ -152,13 +152,12 @@ fn printHotSpots(
     for (0..count) |i| {
         const entry = entries.get(i);
         var rip_buf: [100]u8 = undefined;
-        var rip_buf_writer = std.io.fixedBufferStream(&rip_buf);
-        try std.fmt.format(
-            rip_buf_writer.writer(),
+        var rip_buf_writer = std.Io.Writer.fixed(&rip_buf);
+        try rip_buf_writer.print(
             "0x{x}",
             .{entry.key},
         );
-        const rip_str = rip_buf_writer.getWritten();
+        const rip_str = rip_buf_writer.buffered();
 
         // std.debug.print("{s} {s} {s} {s}\n", .{
         //     "addr2line",

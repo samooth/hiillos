@@ -1,6 +1,6 @@
 const std = @import("std");
 const abi = @import("abi");
-pub const qoi = @import("qoi");
+pub const qoi = @import("qoi.zig");
 
 const caps = abi.caps;
 const input = abi.input;

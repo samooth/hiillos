@@ -1,9 +1,10 @@
 const std = @import("std");
 
 pub fn writePartition(
+    io: std.Io,
     alloc: std.mem.Allocator,
-    writer: *std.fs.File.Writer,
-    root: std.fs.Dir,
+    writer: *std.Io.File.Writer,
+    root: std.Io.Dir,
     sector_size: u16,
     physical_sector: u32,
 ) !usize {
@@ -15,11 +16,12 @@ pub fn writePartition(
     };
 
     var tree = try collectTree(
+        io,
         alloc,
         root,
         info.bytes_per_cluster,
     );
-    defer tree.deinit(alloc);
+    defer tree.deinit(io, alloc);
 
     const unusable_clusters = 2;
     info.total_clusters = @max(tree.clustersNeeded() + unusable_clusters, 65525);
@@ -92,6 +94,7 @@ pub fn writePartition(
     std.debug.assert(writer.pos + writer.interface.end ==
         (info.data_region_sector + info.physical_sector) * info.sector_size);
     try writeDataRegion(
+        io,
         &writer.interface,
         info,
         &tree,
@@ -114,8 +117,8 @@ fn ceilMultipleOf(v: u32, base: u32) u32 {
 
 const Tree = struct {
     arena: std.heap.ArenaAllocator,
-    dirs: std.ArrayList(Dir) = .{},
-    files: std.ArrayList(File) = .{},
+    dirs: std.ArrayList(Dir) = .empty,
+    files: std.ArrayList(File) = .empty,
     // absolute_path: []const u8,
     // lookup: std.StringArrayHashMapUnmanaged() = .{},
 
@@ -144,7 +147,7 @@ const Tree = struct {
             });
         }
 
-        var it = try std.fs.path.componentIterator(dir_path);
+        var it = std.fs.path.componentIterator(dir_path);
         var cur: u16 = 0;
         while (it.next()) |dir| {
             cur = self.findDir(cur, dir.name) orelse
@@ -220,10 +223,11 @@ const Tree = struct {
 
     fn deinit(
         self: *@This(),
+        io: std.Io,
         alloc: std.mem.Allocator,
     ) void {
         for (self.files.items) |f|
-            f.inner.close();
+            f.inner.close(io);
         self.dirs.deinit(alloc);
         self.files.deinit(alloc);
         self.arena.deinit();
@@ -242,7 +246,7 @@ const Dir = struct {
 
 const File = struct {
     basename: []const u8,
-    inner: std.fs.File,
+    inner: std.Io.File,
     clusters: u32,
     size: u32 = 0,
     parent: u16,
@@ -250,8 +254,9 @@ const File = struct {
 };
 
 fn collectTree(
+    io: std.Io,
     alloc: std.mem.Allocator,
-    root: std.fs.Dir,
+    root: std.Io.Dir,
     bytes_per_cluster: u64,
 ) !Tree {
     var tree: Tree = .{
@@ -266,15 +271,16 @@ fn collectTree(
     var walker = try root.walk(alloc);
     defer walker.deinit();
 
-    while (try walker.next()) |entry| {
+    while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .file => {
                 const file = try entry.dir.openFile(
+                    io,
                     entry.basename,
                     .{},
                 );
-                errdefer file.close();
-                const stat = try file.stat();
+                errdefer file.close(io);
+                const stat = try file.stat(io);
                 const clusters = std.math.divCeil(
                     u64,
                     stat.size,
@@ -314,7 +320,7 @@ fn collectTree(
 
 fn estimateSize(
     alloc: std.mem.Allocator,
-    root: std.fs.Dir,
+    root: std.Io.Dir,
     bytes_per_cluster: u64,
 ) !SizeEstimation {
     var walker = try root.walk(alloc);
@@ -419,6 +425,7 @@ fn writeFatRegion(
 }
 
 fn writeDataRegion(
+    io: std.Io,
     writer: *std.Io.Writer,
     info: Info,
     tree: *const Tree,
@@ -484,7 +491,7 @@ fn writeDataRegion(
         std.debug.assert(next == file.cluster);
         next = file.cluster + file.clusters;
 
-        var file_reader = file.inner.reader(&.{});
+        var file_reader = file.inner.reader(io, &.{});
         const written = try file_reader.interface.streamRemaining(writer);
 
         if (written != file.size)

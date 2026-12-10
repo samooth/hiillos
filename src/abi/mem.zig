@@ -208,7 +208,7 @@ pub const SlabSize = enum(u5) {
     }
 
     pub fn next(self: @This()) ?@This() {
-        return std.meta.intToEnum(@This(), @intFromEnum(self) + 1) catch return null;
+        return std.enums.fromInt(@This(), @intFromEnum(self) + 1) orelse return null;
     }
 
     pub fn sizeBytes(self: @This()) usize {
