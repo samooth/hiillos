@@ -104,7 +104,7 @@ pub const X86IrqAllocator = struct {
 
 const irq_bitmap_len = 0x100 / 8;
 var irq_bitmap: [irq_bitmap_len]std.atomic.Value(u8) = b: {
-    var bitmap: [irq_bitmap_len]std.atomic.Value(u8) = .{std.atomic.Value(u8).init(0xFF)} ** irq_bitmap_len;
+    var bitmap: [irq_bitmap_len]std.atomic.Value(u8) = abi.util.repeat(std.atomic.Value(u8), irq_bitmap_len, std.atomic.Value(u8).init(0xFF));
 
     for (0..apic.irqs.avail_count) |i| {
         freeIrq(&bitmap, @truncate(i)) catch unreachable;

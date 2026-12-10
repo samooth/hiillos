@@ -18,8 +18,75 @@ pub fn copyForwardsVolatile(comptime T: type, dest: []volatile T, source: []cons
     for (dest[0..source.len], source) |*d, s| d.* = s;
 }
 
+pub const is_0_17 = @import("builtin").zig_version.minor >= 17;
+
+// ELF types moved under `std.elf.Elf64` in Zig 0.17.
+pub const Elf64_Phdr = if (@hasDecl(std.elf, "Elf64_Phdr")) std.elf.Elf64_Phdr else std.elf.Elf64.Phdr;
+pub const Elf64_Sym = if (@hasDecl(std.elf, "Elf64_Sym")) std.elf.Elf64_Sym else std.elf.Elf64.Sym;
+pub const Elf64_Rela = if (@hasDecl(std.elf, "Elf64_Rela")) std.elf.Elf64_Rela else std.elf.Elf64.Rela;
+
+/// Returns `[n]T` filled with `value`.
+/// Portable replacement for the `x ** n` array-repeat operator removed in Zig 0.17.
+pub fn repeat(comptime T: type, comptime n: usize, value: T) [n]T {
+    var items: [n]T = undefined;
+    for (&items) |*item| item.* = value;
+    return items;
+}
+
+/// `@bitCast` that also accepts extern structs, which Zig 0.17 no longer allows.
+pub fn bitCast(comptime T: type, value: anytype) T {
+    const V = @TypeOf(value);
+    comptime std.debug.assert(@sizeOf(V) == @sizeOf(T));
+    var out: T = undefined;
+    @memcpy(std.mem.asBytes(&out), std.mem.asBytes(&value));
+    return out;
+}
+
+pub const StructFieldAttrs = if (@hasDecl(std.builtin.Type, "StructField"))
+    std.builtin.Type.StructField.Attributes
+else
+    std.builtin.Type.Struct.FieldAttributes;
+
+pub const UnionFieldAttrs = if (@hasDecl(std.builtin.Type, "UnionField"))
+    std.builtin.Type.UnionField.Attributes
+else
+    std.builtin.Type.Union.FieldAttributes;
+
+/// @typeInfo(...).Struct/Union field access, abstracting 0.16 (`fields`)
+/// and 0.17 (`field_names`/`field_types`).
+pub fn fieldCount(comptime info: anytype) usize {
+    if (comptime @hasField(@TypeOf(info), "fields")) return info.fields.len;
+    return info.field_names.len;
+}
+
+pub fn fieldName(comptime info: anytype, comptime i: usize) [:0]const u8 {
+    if (comptime @hasField(@TypeOf(info), "fields")) return info.fields[i].name;
+    return info.field_names[i];
+}
+
+pub fn fieldType(comptime info: anytype, comptime i: usize) type {
+    if (comptime @hasField(@TypeOf(info), "fields")) return info.fields[i].type;
+    return info.field_types[i];
+}
+
+/// Fn params, abstracting 0.16 (`params`) and 0.17 (`param_types`).
+pub fn fnParamCount(comptime fn_info: anytype) usize {
+    if (comptime @hasField(@TypeOf(fn_info), "params")) return fn_info.params.len;
+    return fn_info.param_types.len;
+}
+
+pub fn fnParamType(comptime fn_info: anytype, comptime i: usize) ?type {
+    if (comptime @hasField(@TypeOf(fn_info), "params")) return fn_info.params[i].type;
+    return fn_info.param_types[i];
+}
+
 pub fn AsVolatile(comptime T: type) type {
     const info = @typeInfo(T).pointer;
+    if (comptime @hasField(@TypeOf(info), "attrs")) {
+        var attrs = info.attrs;
+        attrs.@"volatile" = true;
+        return @Pointer(info.size, attrs, info.child, info.sentinel());
+    }
     return @Pointer(info.size, .{
         .@"const" = info.is_const,
         .@"volatile" = true,
@@ -59,9 +126,10 @@ pub fn debugFieldOffsets(comptime T: type) void {
     const v: T = undefined;
 
     log.info("struct {any} field offsets:", .{T});
-    inline for (s.fields) |field| {
-        const offs = @intFromPtr(&@field(&v, field.name)) - @intFromPtr(&v);
-        log.info(" - 0x{x}: {s}", .{ offs, field.name });
+    inline for (0..fieldCount(s)) |i| {
+        const name = comptime fieldName(s, i);
+        const offs = @intFromPtr(&@field(&v, name)) - @intFromPtr(&v);
+        log.info(" - 0x{x}: {s}", .{ offs, name });
     }
 }
 
@@ -69,19 +137,28 @@ pub fn debugFieldOffsets(comptime T: type) void {
 // since zig packed structs are not like in every other language
 pub fn pack(comptime T: type) type {
     const s = comptime @typeInfo(T).Struct;
-    const n_fields = comptime s.fields.len;
+    const n_fields = comptime fieldCount(s);
 
     var field_names: [n_fields][]const u8 = undefined;
     var field_types: [n_fields]type = undefined;
-    var field_attrs: [n_fields]std.builtin.Type.StructField.Attributes = undefined;
-    inline for (s.fields, 0..) |field, i| {
-        field_names[i] = field.name;
-        field_types[i] = field.type;
-        field_attrs[i] = .{
-            .@"comptime" = field.is_comptime,
-            .@"align" = 1,
-            .default_value_ptr = field.default_value_ptr,
-        };
+    var field_attrs: [n_fields]StructFieldAttrs = undefined;
+    if (comptime @hasField(@TypeOf(s), "fields")) {
+        inline for (s.fields, 0..) |field, i| {
+            field_names[i] = field.name;
+            field_types[i] = field.type;
+            field_attrs[i] = .{
+                .@"comptime" = field.is_comptime,
+                .@"align" = 1,
+                .default_value_ptr = field.default_value_ptr,
+            };
+        }
+    } else {
+        inline for (s.field_names, s.field_types, s.field_attrs, 0..) |name, ty, attrs, i| {
+            field_names[i] = name;
+            field_types[i] = ty;
+            field_attrs[i] = attrs;
+            field_attrs[i].@"align" = 1;
+        }
     }
 
     return @Struct(s.layout, s.backing_integer, &field_names, &field_types, &field_attrs);
@@ -736,17 +813,18 @@ pub fn Protocol(comptime spec: type) type {
         // handler: fn (msg: *sys.Message) void,
     };
 
-    var variants: [info.@"struct".fields.len]Variant = undefined;
+    const n_fields = comptime fieldCount(info.@"struct");
+    var variants: [n_fields]Variant = undefined;
 
-    var handlers_names: [info.@"struct".fields.len][]const u8 = undefined;
-    var handlers_types: [info.@"struct".fields.len]type = undefined;
-    var handlers_attrs: [info.@"struct".fields.len]std.builtin.Type.StructField.Attributes = undefined;
+    var handlers_names: [n_fields][]const u8 = undefined;
+    var handlers_types: [n_fields]type = undefined;
+    var handlers_attrs: [n_fields]StructFieldAttrs = undefined;
 
-    var message_variant_names: [info.@"struct".fields.len][]const u8 = undefined;
-    var message_variant_values: [info.@"struct".fields.len]u8 = undefined;
-    for (&message_variant_names, &message_variant_values, info.@"struct".fields, 0..) |*name, *value, spec_field, i| {
-        name.* = spec_field.name;
-        value.* = @intCast(i);
+    var message_variant_names: [n_fields][]const u8 = undefined;
+    var message_variant_values: [n_fields]u8 = undefined;
+    inline for (0..n_fields) |i| {
+        message_variant_names[i] = fieldName(info.@"struct", i);
+        message_variant_values[i] = @intCast(i);
     }
     const MessageVariant: type = @Enum(
         if (message_variant_names.len == 0) void else u8,
@@ -755,7 +833,9 @@ pub fn Protocol(comptime spec: type) type {
         &message_variant_values,
     );
 
-    inline for (info.@"struct".fields, 0..) |field, i| {
+    inline for (0..n_fields) |i| {
+        const field_name = fieldName(info.@"struct", i);
+        const field_type = fieldType(info.@"struct", i);
         // RPC call param serializer/deserializer
         var input_msg: MessageUsage = .{};
         // RPC call result serializer/deserializer
@@ -764,7 +844,7 @@ pub fn Protocol(comptime spec: type) type {
         // the arg "0" is an enum of the call type
         _ = input_msg.addType(MessageVariant);
 
-        const field_info = comptime @typeInfo(field.type);
+        const field_info = comptime @typeInfo(field_type);
         if (field_info != .@"fn")
             @compileError("Protocol input struct fields have to be of type fn");
 
@@ -773,18 +853,15 @@ pub fn Protocol(comptime spec: type) type {
 
         const return_ty = @typeInfo(field_info.@"fn".return_type.?);
         if (return_ty == .@"struct" and return_ty.@"struct".is_tuple) {
-            for (return_ty.@"struct".fields) |f| {
-                _ = output_msg.addType(f.type);
+            inline for (0..fieldCount(return_ty.@"struct")) |ri| {
+                _ = output_msg.addType(fieldType(return_ty.@"struct", ri));
             }
         } else {
             _ = output_msg.addType(field_info.@"fn".return_type.?);
         }
 
-        inline for (field_info.@"fn".params) |param| {
-            if (param.is_generic)
-                @compileError("Protocol input functions cannot be generic");
-
-            const param_ty = param.type orelse
+        inline for (0..fnParamCount(field_info.@"fn")) |pi| {
+            const param_ty = fnParamType(field_info.@"fn", pi) orelse
                 @compileError("Protocol input function parameters have to have types");
 
             _ = input_msg.addType(param_ty);
@@ -806,14 +883,14 @@ pub fn Protocol(comptime spec: type) type {
             .output_converter = output_converter,
             .input_ty = input_ty,
             .output_ty = output_ty,
-            .handler = field.name,
+            .handler = field_name,
         };
 
-        handlers_names[i] = field.name;
+        handlers_names[i] = field_name;
         handlers_types[i] = fn (ctx: anytype, sender: u32, req: TupleWithoutFirst(input_ty)) output_ty;
         handlers_attrs[i] = .{
             .@"comptime" = false,
-            .@"align" = @alignOf(field.type),
+            .@"align" = @alignOf(field_type),
             .default_value_ptr = null,
         };
     }
@@ -825,7 +902,7 @@ pub fn Protocol(comptime spec: type) type {
 
     return struct {
         fn ReturnType(comptime id: MessageVariant) type {
-            return info.@"struct".fields[@intFromEnum(id)].type;
+            return fieldType(info.@"struct", @intFromEnum(id));
         }
 
         fn VariantOf(comptime id: MessageVariant) Variant {
@@ -1054,7 +1131,7 @@ const MessageUsage = struct {
     fn MakeStruct(comptime self: @This()) type {
         var field_names: [self.data_cnt][]const u8 = undefined;
         var field_types: [self.data_cnt]type = undefined;
-        var field_attrs: [self.data_cnt]std.builtin.Type.StructField.Attributes = undefined;
+        var field_attrs: [self.data_cnt]StructFieldAttrs = undefined;
         for (self.data[0..self.data_cnt], 0..) |s, i| {
             field_names[i] = s.name;
             field_types[i] = s.type;
@@ -1130,7 +1207,7 @@ const MessageUsage = struct {
 
                 // std.log.info("serialize data={}", .{data});
 
-                const data_as_regs: [regs]u64 = @bitCast(data);
+                const data_as_regs: [regs]u64 = bitCast([regs]u64, data);
 
                 var extra_idx: u7 = 0;
 
@@ -1166,7 +1243,7 @@ const MessageUsage = struct {
             pub fn deserializeVariant(msg: *const sys.Message) ?self.data[0].fake_type {
                 var data_as_regs: [regs]u64 = undefined;
                 data_as_regs[0] = msg.arg0;
-                const data: Struct = @bitCast(data_as_regs);
+                const data: Struct = bitCast(Struct, data_as_regs);
                 return std.enums.fromInt(
                     self.data[0].fake_type,
                     @field(data, self.data[0].name),
@@ -1210,7 +1287,7 @@ const MessageUsage = struct {
                         extra_idx += 1;
                     }
                 }
-                const data: Struct = @bitCast(data_as_regs);
+                const data: Struct = bitCast(Struct, data_as_regs);
 
                 inline for (self.data[0 .. self.data_cnt - 1]) |f| {
                     if (f.encode_type == .err) {
@@ -1236,16 +1313,17 @@ fn TupleWithoutFirst(comptime tuple: type) type {
     //     return void;
 
     const s = @typeInfo(tuple).@"struct";
-    if (s.fields.len == 0)
+    const n_fields = fieldCount(s);
+    if (n_fields == 0)
         @compileError("cannot pop the first field from an empty struct");
-    if (s.fields.len == 1)
+    if (n_fields == 1)
         return void;
     // if (s.fields.len == 2)
     //     return s.fields[1].type;
 
-    var field_types: [s.fields.len - 1]type = undefined;
-    inline for (s.fields[1..], 0..) |f, i| {
-        field_types[i] = f.type;
+    var field_types: [n_fields - 1]type = undefined;
+    inline for (0..n_fields - 1) |i| {
+        field_types[i] = fieldType(s, i + 1);
     }
     return @Tuple(&field_types);
 }
@@ -1258,9 +1336,10 @@ fn tuplePopFirst(tuple: anytype) TupleWithoutFirst(@TypeOf(tuple)) {
 
     const prev = @typeInfo(@TypeOf(tuple)).@"struct";
 
-    if (prev.fields.len == 0)
+    const prev_count = comptime fieldCount(prev);
+    if (prev_count == 0)
         @compileError("cannot pop the first field from an empty struct");
-    if (prev.fields.len == 1)
+    if (prev_count == 1)
         return {};
     // if (prev.fields.len == 2)
     //     return tuple.@"1";
@@ -1268,8 +1347,8 @@ fn tuplePopFirst(tuple: anytype) TupleWithoutFirst(@TypeOf(tuple)) {
     const next = @typeInfo(Result).@"struct";
 
     var result: Result = undefined;
-    inline for (prev.fields[1..], next.fields) |prev_f, next_f| {
-        @field(result, next_f.name) = @field(tuple, prev_f.name);
+    inline for (0..prev_count - 1) |i| {
+        @field(result, fieldName(next, i)) = @field(tuple, fieldName(prev, i + 1));
     }
 
     return result;

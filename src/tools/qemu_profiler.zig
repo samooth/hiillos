@@ -135,7 +135,7 @@ fn printHotSpots(
     std.debug.print("\n{} most hit addresses:\n", .{max_entries});
     const count = @min(entries.len, max_entries);
 
-    var source_lines: [max_entries]std.ArrayListUnmanaged(u8) = [1]std.ArrayListUnmanaged(u8){.{}} ** max_entries;
+    var source_lines: [max_entries]std.ArrayListUnmanaged(u8) = std.mem.zeroes([max_entries]std.ArrayListUnmanaged(u8));
     defer for (&source_lines) |*source_line| {
         defer source_line.deinit(gpa.allocator());
     };

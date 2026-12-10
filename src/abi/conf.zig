@@ -58,4 +58,8 @@ pub const IPC_BENCHMARK_PERFMON: bool = false;
 pub const SCHED_STRESS_TEST: bool = false;
 pub const FUTEX_STRESS_TEST: bool = false;
 
-pub const IS_DEBUG = builtin.mode == .Debug or builtin.mode == .ReleaseSafe;
+// optimize mode variant names changed in Zig 0.17 (Debug -> debug, ReleaseSafe -> safe)
+pub const IS_DEBUG = if (builtin.zig_version.minor >= 17)
+    builtin.mode == .debug or builtin.mode == .safe
+else
+    builtin.mode == .Debug or builtin.mode == .ReleaseSafe;

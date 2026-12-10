@@ -95,7 +95,8 @@ pub fn Daemon(comptime Ctx: type) type {
                     const Resp = Req.Response;
 
                     const handler = inline for (Ctx.routes) |handler| {
-                        const HandlerTy = @typeInfo(@TypeOf(handler)).@"fn".params[1].type.?;
+                        const handler_fn = @typeInfo(@TypeOf(handler)).@"fn";
+                        const HandlerTy = abi.util.fnParamType(handler_fn, 1).?;
                         if (HandlerTy.Request == Req) break handler;
                     } else {
                         @compileError(std.fmt.comptimePrint("missing handler for {}", .{Req}));
@@ -191,7 +192,7 @@ pub fn Request(comptime requests: []const type) type {
     var enum_values: [requests.len]TagType = undefined;
     var union_names: [requests.len][]const u8 = undefined;
     var union_types: [requests.len]type = undefined;
-    var union_attrs: [requests.len]std.builtin.Type.UnionField.Attributes = undefined;
+    var union_attrs: [requests.len]abi.util.UnionFieldAttrs = undefined;
     for (requests, 0..) |req, i| {
         union_attrs[i] = .{ .@"align" = @alignOf(req) };
         union_names[i] = @typeName(req);
@@ -327,8 +328,9 @@ pub fn serializeInner(msg: anytype) Message(messageInfo(@TypeOf(msg))) {
             var res: Message(msg_info) = .{};
             var data_i: usize = 0;
             var caps_i: usize = 0;
-            inline for (t.fields) |field| {
-                const val = serializeInner(@field(msg, field.name));
+            inline for (0..comptime abi.util.fieldCount(t)) |fi| {
+                const field_name = comptime abi.util.fieldName(t, fi);
+                const val = serializeInner(@field(msg, field_name));
                 std.mem.copyForwards(
                     u8,
                     res.data[data_i..],
@@ -348,8 +350,8 @@ pub fn serializeInner(msg: anytype) Message(messageInfo(@TypeOf(msg))) {
             inline else => |v| {
                 const data = serializeInner(std.meta.activeTag(msg)).merge(serializeInner(v));
                 return .{
-                    .data = data.data ++ [1]u8{0} ** (msg_info.in_line.data_size - data.data.len),
-                    .caps = data.caps ++ [1]caps.Handle{.{}} ** (msg_info.in_line.cap_count - data.caps.len),
+                    .data = data.data ++ abi.util.repeat(u8, msg_info.in_line.data_size - data.data.len, 0),
+                    .caps = data.caps ++ abi.util.repeat(caps.Handle, msg_info.in_line.cap_count - data.caps.len, .{}),
                 };
             },
         },
@@ -394,7 +396,7 @@ test {
 test {
     const data = .{
         @as(?caps.Frame, caps.Frame{ .cap = 4 }),
-        @as([4:0]u8, [1:0]u8{44} ** 4),
+        [4:0]u8{ 44, 44, 44, 44 },
     };
     const msg = serializeInner(data);
     try std.testing.expect(msg.caps.len == 1);
@@ -538,14 +540,16 @@ pub fn deserializeInner(comptime T: type, msg: Message(messageInfo(T))) Error!T 
             var res: T = undefined;
             comptime var data_i: usize = 0;
             comptime var caps_i: usize = 0;
-            inline for (t.fields) |field| {
-                const field_msg_info = comptime messageInfo(field.type);
-                const field_val = try deserializeInner(field.type, .{
+            inline for (0..comptime abi.util.fieldCount(t)) |fi| {
+                const field_name = comptime abi.util.fieldName(t, fi);
+                const field_type = abi.util.fieldType(t, fi);
+                const field_msg_info = comptime messageInfo(field_type);
+                const field_val = try deserializeInner(field_type, .{
                     .data = msg.data[data_i .. data_i + field_msg_info.in_line.data_size].*,
                     .caps = msg.caps[caps_i .. caps_i + field_msg_info.in_line.cap_count].*,
                 });
 
-                @field(res, field.name) = field_val;
+                @field(res, field_name) = field_val;
 
                 data_i += field_msg_info.in_line.data_size;
                 caps_i += field_msg_info.in_line.cap_count;
@@ -602,7 +606,7 @@ test {
         b: u32 = 0,
         c: ?caps.Frame = null,
         d: [2]caps.Notify = .{ .{}, .{} },
-        e: [8:0]u8 = [1:0]u8{0} ** 8,
+        e: [8:0]u8 = [8:0]u8{ 0, 0, 0, 0, 0, 0, 0, 0 },
         f: enum(u8) {
             a,
             b,
@@ -614,7 +618,7 @@ test {
             b: u32,
         } = .{ .a = 0 },
         h: sys.ErrorEnum = .bad_handle,
-        i: [10]u128 = [1]u128{0} ** 10,
+        i: [10]u128 = abi.util.repeat(u128, 10, 0),
     };
 
     try std.testing.fuzz({}, struct {
@@ -663,8 +667,8 @@ pub fn Message(comptime _info: MessageInfo) type {
     const extra_data_regs = std.math.divCeil(usize, extra_data_size, 8) catch unreachable;
 
     return extern struct {
-        data: [data_size]u8 = [1]u8{0} ** data_size,
-        caps: [cap_count]caps.Handle = [1]caps.Handle{.{}} ** cap_count,
+        data: [data_size]u8 = abi.util.repeat(u8, data_size, 0),
+        caps: [cap_count]caps.Handle = abi.util.repeat(caps.Handle, cap_count, .{}),
 
         const info: MessageInfo = _info;
 
@@ -693,7 +697,7 @@ pub fn Message(comptime _info: MessageInfo) type {
                 std.mem.copyForwards(u8, small, std.mem.asBytes(&self.data));
             } else {
                 std.mem.copyForwards(u8, small, std.mem.asBytes(self.data[0..sys_msg_size]));
-                var extra_regs: [extra_data_regs]u64 = [1]u64{0} ** extra_data_regs;
+                var extra_regs: [extra_data_regs]u64 = abi.util.repeat(u64, extra_data_regs, 0);
                 std.mem.copyForwards(
                     u8,
                     std.mem.asBytes(&extra_regs),
@@ -727,7 +731,7 @@ pub fn Message(comptime _info: MessageInfo) type {
                 std.mem.copyForwards(u8, &self.data, small[0..data_size]);
             } else {
                 std.mem.copyForwards(u8, self.data[0..sys_msg_size], small);
-                var extra_regs: [extra_data_regs]u64 = [1]u64{0} ** extra_data_regs;
+                var extra_regs: [extra_data_regs]u64 = abi.util.repeat(u64, extra_data_regs, 0);
                 for (&extra_regs, 0..) |*extra, i| {
                     const res = try sys.selfGetExtra(@truncate(i));
                     // log.debug("data selfGetExtra({}) => {}, {}", .{ i, res.val, res.is_cap });
@@ -913,12 +917,12 @@ pub fn messageInfo(comptime T: type) MessageInfo {
         .vector => |t| return messageInfo(t.child).mul(t.len),
         .@"struct" => |t| {
             var acc = messageInfo(void);
-            inline for (t.fields) |field| acc.append(field.type);
+            inline for (0..comptime abi.util.fieldCount(t)) |fi| acc.append(abi.util.fieldType(t, fi));
             return acc;
         },
         .@"union" => |t| {
             var acc = messageInfo(void);
-            inline for (t.fields) |field| acc.overlap(field.type);
+            inline for (0..comptime abi.util.fieldCount(t)) |fi| acc.overlap(abi.util.fieldType(t, fi));
             return messageInfo(t.tag_type.?).add(acc);
         },
         // .error_union => |t| {

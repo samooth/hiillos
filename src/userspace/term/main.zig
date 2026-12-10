@@ -404,7 +404,7 @@ pub const Terminal = struct {
                 };
                 const letter = &abi.font.glyphs[self.terminal_buf_front[i]];
                 const fg, const bg = self.terminal_buf_front_col[i].unpack();
-                to.fillGlyph(letter, @bitCast(fg), @bitCast(bg));
+                to.fillGlyph(letter, abi.util.bitCast(u32, fg), abi.util.bitCast(u32, bg));
 
                 damage.addRect(.{
                     .pos = .{ @as(i32, @intCast(x)) * 8, @as(i32, @intCast(y)) * 16 },

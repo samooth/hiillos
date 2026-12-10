@@ -7,6 +7,37 @@ const log = std.log.scoped(.loader);
 
 const Slide = usize;
 
+// Elf64.Phdr field names changed in Zig 0.17 (p_type -> type, ...).
+fn phdrType(phdr: abi.util.Elf64_Phdr) u32 {
+    if (comptime @hasField(@TypeOf(phdr), "type")) return @intFromEnum(phdr.type);
+    return phdrType(phdr);
+}
+
+fn phdrFlags(phdr: abi.util.Elf64_Phdr) u32 {
+    if (comptime @hasField(@TypeOf(phdr), "flags")) return @bitCast(phdr.flags);
+    return phdrFlags(phdr);
+}
+
+fn phdrOffset(phdr: abi.util.Elf64_Phdr) u64 {
+    if (comptime @hasField(@TypeOf(phdr), "offset")) return phdr.offset;
+    return phdrOffset(phdr);
+}
+
+fn phdrVaddr(phdr: abi.util.Elf64_Phdr) u64 {
+    if (comptime @hasField(@TypeOf(phdr), "vaddr")) return phdr.vaddr;
+    return phdrVaddr(phdr);
+}
+
+fn phdrFilesz(phdr: abi.util.Elf64_Phdr) u64 {
+    if (comptime @hasField(@TypeOf(phdr), "filesz")) return phdr.filesz;
+    return phdrFilesz(phdr);
+}
+
+fn phdrMemsz(phdr: abi.util.Elf64_Phdr) u64 {
+    if (comptime @hasField(@TypeOf(phdr), "memsz")) return phdr.memsz;
+    return phdrMemsz(phdr);
+}
+
 //
 
 pub fn exec(elf: []const u8) !void {
@@ -79,7 +110,7 @@ pub const Manifest = extern struct {
 
     pub fn new(comptime info: Info) @This() {
         return @This(){
-            .name = (info.name ++ .{0} ** (112 - info.name.len)).*,
+            .name = (info.name ++ abi.util.repeat(u8, 112 - info.name.len, 0)).*,
         };
     }
 
@@ -107,7 +138,7 @@ pub const Resource = extern struct {
     pub fn new(comptime info: Info) @This() {
         return .{
             .ty = info.ty,
-            .name = (info.name ++ .{0} ** (99 - info.name.len)).*,
+            .name = (info.name ++ abi.util.repeat(u8, 99 - info.name.len, 0)).*,
             .note = info.note,
         };
     }
@@ -122,7 +153,7 @@ pub const Elf = struct {
     data: []const u8,
     header: ?std.elf.Header = null,
 
-    program: ?[]align(1) const std.elf.Elf64_Phdr = null,
+    program: ?[]align(1) const abi.util.Elf64_Phdr = null,
     sections: ?[]align(1) const std.elf.Elf64_Shdr = null,
 
     symbol_table: ?[]const u8 = null,
@@ -146,27 +177,27 @@ pub const Elf = struct {
 
     fn handleLoadableSegment(
         bin: []const u8,
-        phdr: std.elf.Elf64_Phdr,
+        phdr: abi.util.Elf64_Phdr,
         vmem_dst: caps.Vmem,
         slide: Slide,
     ) !void {
-        if (phdr.p_type != std.elf.PT_LOAD or phdr.p_memsz == 0) return;
+        if (phdrType(phdr) != @intFromEnum(std.elf.PT.LOAD) or phdrMemsz(phdr) == 0) return;
 
-        const seg_bot = std.mem.alignBackward(usize, phdr.p_vaddr, 0x1000);
-        const seg_top = std.mem.alignForward(usize, phdr.p_vaddr + phdr.p_memsz, 0x1000);
+        const seg_bot = std.mem.alignBackward(usize, phdrVaddr(phdr), 0x1000);
+        const seg_top = std.mem.alignForward(usize, phdrVaddr(phdr) + phdrMemsz(phdr), 0x1000);
         const seg_size = seg_top - seg_bot;
 
         const flags = abi.sys.MapFlags{
             .fixed = true,
-            .read = phdr.p_flags & std.elf.PF_R != 0,
-            .write = phdr.p_flags & std.elf.PF_W != 0,
-            .exec = phdr.p_flags & std.elf.PF_X != 0,
+            .read = phdrFlags(phdr) & std.elf.PF_R != 0,
+            .write = phdrFlags(phdr) & std.elf.PF_W != 0,
+            .exec = phdrFlags(phdr) & std.elf.PF_X != 0,
         };
 
         const frame = try caps.Frame.create(seg_size, .{});
         defer frame.close();
 
-        const data_off = phdr.p_vaddr - seg_bot;
+        const data_off = phdrVaddr(phdr) - seg_bot;
         const bytes = try Elf.getProgramData(bin, phdr);
         try frame.write(data_off, bytes);
 
@@ -197,7 +228,7 @@ pub const Elf = struct {
             data: []const u8,
             string_table: ?[]const u8,
             sections: []align(1) const std.elf.Elf64_Shdr,
-            symbols: []align(1) const std.elf.Elf64_Sym,
+            symbols: []align(1) const abi.util.Elf64_Sym,
             slide: Slide,
 
             pub const Next = struct {
@@ -310,13 +341,13 @@ pub const Elf = struct {
         return try self.externStructMagicIterator(Resource, "export");
     }
 
-    pub fn symbols(self: *@This()) ![]align(1) const std.elf.Elf64_Sym {
+    pub fn symbols(self: *@This()) ![]align(1) const abi.util.Elf64_Sym {
         const symbol_table = try self.getSymbolTable();
 
         return @as(
-            [*]align(1) const std.elf.Elf64_Sym,
+            [*]align(1) const abi.util.Elf64_Sym,
             @ptrCast(@alignCast(symbol_table)),
-        )[0 .. symbol_table.len / @sizeOf(std.elf.Elf64_Sym)];
+        )[0 .. symbol_table.len / @sizeOf(abi.util.Elf64_Sym)];
     }
 
     pub fn getSectionData(bin: []const u8, shdr: std.elf.Elf64_Shdr) ![]const u8 {
@@ -347,7 +378,7 @@ pub const Elf = struct {
         return self.header.?;
     }
 
-    pub fn getProgram(self: *@This()) ![]align(1) const std.elf.Elf64_Phdr {
+    pub fn getProgram(self: *@This()) ![]align(1) const abi.util.Elf64_Phdr {
         if (self.program) |s| return s;
 
         const header = try self.getHeader();
@@ -409,29 +440,29 @@ pub const Elf = struct {
         return std.mem.sliceTo(strtab[off..], 0);
     }
 
-    fn getProgramData(bin: []const u8, phdr: std.elf.Elf64_Phdr) ![]const u8 {
+    fn getProgramData(bin: []const u8, phdr: abi.util.Elf64_Phdr) ![]const u8 {
         // bounds checking
         if (bin.len < std.math.add(
             u64,
-            phdr.p_offset,
-            phdr.p_filesz,
+            phdrOffset(phdr),
+            phdrFilesz(phdr),
         ) catch return error.OutOfBounds)
             return error.OutOfBounds;
 
-        return bin[phdr.p_offset..][0..phdr.p_filesz];
+        return bin[phdrOffset(phdr)..][0..phdrFilesz(phdr)];
     }
 
-    fn programHeaders(bin: []const u8, header: std.elf.Header) ![]align(1) const std.elf.Elf64_Phdr {
+    fn programHeaders(bin: []const u8, header: std.elf.Header) ![]align(1) const abi.util.Elf64_Phdr {
         // bounds checking
         if (bin.len < std.math.add(
             u64,
             header.phoff,
-            std.math.mul(u64, header.phnum, @sizeOf(std.elf.Elf64_Phdr)) catch
+            std.math.mul(u64, header.phnum, @sizeOf(abi.util.Elf64_Phdr)) catch
                 return error.OutOfBounds,
         ) catch return error.OutOfBounds)
             return error.OutOfBounds;
 
-        const program_headers: [*]align(1) const std.elf.Elf64_Phdr = @ptrCast(@alignCast(bin.ptr + header.phoff));
+        const program_headers: [*]align(1) const abi.util.Elf64_Phdr = @ptrCast(@alignCast(bin.ptr + header.phoff));
         return program_headers[0..header.phnum];
     }
 

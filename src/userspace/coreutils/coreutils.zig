@@ -46,18 +46,31 @@ pub fn main(ctx: Ctx) anyerror!void {
 }
 
 fn install() !void {
-    const variants = @typeInfo(coreutils.Command).@"enum".fields;
-    inline for (variants) |cmd| {
-        if (comptime std.mem.eql(u8, cmd.name, "coreutils")) continue;
-        try installAs(cmd.name);
+    const variants = @typeInfo(coreutils.Command).@"enum";
+    if (comptime @hasField(@TypeOf(variants), "fields")) {
+        inline for (variants.fields) |cmd| {
+            if (comptime std.mem.eql(u8, cmd.name, "coreutils")) continue;
+            try installAs(cmd.name);
+        }
+    } else {
+        inline for (variants.field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "coreutils")) continue;
+            try installAs(name);
+        }
     }
 }
 
 fn list() []const u8 {
     var built_in: []const u8 = "";
-    const variants = @typeInfo(coreutils.Command).@"enum".fields;
-    inline for (variants) |cmd| {
-        built_in = built_in ++ cmd.name;
+    const variants = @typeInfo(coreutils.Command).@"enum";
+    if (comptime @hasField(@TypeOf(variants), "fields")) {
+        inline for (variants.fields) |cmd| {
+            built_in = built_in ++ cmd.name;
+        }
+    } else {
+        inline for (variants.field_names) |name| {
+            built_in = built_in ++ name;
+        }
     }
     return built_in;
 }

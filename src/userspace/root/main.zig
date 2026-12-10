@@ -230,43 +230,43 @@ pub fn main() !void {
 
     const boot_info = @as(*const volatile abi.BootInfo, @ptrFromInt(initfsd.boot_info_addr.load(.acquire))).*;
 
-    const initfsd_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.initfsd.ipc" ++ "\x00" ** 80).*);
+    const initfsd_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.initfsd.ipc" ++ abi.util.repeat(u8, 80, 0)).*);
     initfsd_entry.value_ptr.* = .{
         .handle = (try initfsd.getSender()).cap,
         .type = .sender,
         .given = 1,
     };
-    const hpet_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.hpet" ++ "\x00" ** 82).*);
+    const hpet_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.hpet" ++ abi.util.repeat(u8, 82, 0)).*);
     hpet_entry.value_ptr.* = .{
         .handle = boot_info.hpet.cap,
         .type = .frame,
         .given = 1,
     };
-    // const hpet_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.hpet_info" ++ "\x00" ** 77).*);
+    // const hpet_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.hpet_info" ++ abi.util.repeat(u8, 77, 0)).*);
     // hpet_info_entry.value_ptr.* = .{
     //     .handle = boot_info.hpet_info.cap,
     //     .type = .frame,
     //     .given = 1,
     // };
-    const fb_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.fb" ++ "\x00" ** 84).*);
+    const fb_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.fb" ++ abi.util.repeat(u8, 84, 0)).*);
     fb_entry.value_ptr.* = .{
         .handle = boot_info.framebuffer.cap,
         .type = .frame,
         .given = 1,
     };
-    const fb_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.fb_info" ++ "\x00" ** 79).*);
+    const fb_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.fb_info" ++ abi.util.repeat(u8, 79, 0)).*);
     fb_info_entry.value_ptr.* = .{
         .handle = boot_info.framebuffer_info.cap,
         .type = .frame,
         .given = 1,
     };
-    const mcfg_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.mcfg" ++ "\x00" ** 82).*);
+    const mcfg_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.mcfg" ++ abi.util.repeat(u8, 82, 0)).*);
     mcfg_entry.value_ptr.* = .{
         .handle = boot_info.mcfg.cap,
         .type = .frame,
         .given = 1,
     };
-    const mcfg_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.mcfg_info" ++ "\x00" ** 77).*);
+    const mcfg_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.root.mcfg_info" ++ abi.util.repeat(u8, 77, 0)).*);
     mcfg_info_entry.value_ptr.* = .{
         .handle = boot_info.mcfg_info.cap,
         .type = .frame,

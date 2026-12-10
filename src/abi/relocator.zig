@@ -88,7 +88,7 @@ fn handleRela(
     const raw = try loader.Elf.getSectionData(elf.data, sh);
     if (raw.len == 0) return;
 
-    const Entry = std.elf.Elf64_Rela;
+    const Entry = abi.util.Elf64_Rela;
     const rela_entries = try bytesAsEntries(Entry, raw);
 
     var write_buffer: [buf_cap]u64 = undefined;

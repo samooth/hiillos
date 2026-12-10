@@ -8,13 +8,14 @@ const conf = @import("conf.zig");
 const mem = @import("mem.zig");
 const ring = @import("ring.zig");
 const lock = @import("lock.zig");
+const util = @import("util.zig");
 
 //
 
 pub fn init_thread() void {
     const l = locals();
     l.* = .{
-        .hazard = .{std.ArrayList(DeferFunc).init(allocator())} ** 3,
+        .hazard = util.repeat(std.ArrayList(DeferFunc), 3, .empty),
     };
 
     var all_locals_now = all_locals.load(.monotonic);

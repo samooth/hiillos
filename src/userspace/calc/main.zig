@@ -181,7 +181,7 @@ pub fn main() !void {
     };
 
     while (true) {
-        calc.fb.image.fill(@bitCast(background_col));
+        calc.fb.image.fill(abi.util.bitCast(u32, background_col));
 
         const rect = margin(gui.Rect{
             .pos = .{ 0, 0 },
