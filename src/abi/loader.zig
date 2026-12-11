@@ -10,32 +10,32 @@ const Slide = usize;
 // Elf64.Phdr field names changed in Zig 0.17 (p_type -> type, ...).
 fn phdrType(phdr: abi.util.Elf64_Phdr) u32 {
     if (comptime @hasField(@TypeOf(phdr), "type")) return @intFromEnum(phdr.type);
-    return phdrType(phdr);
+    return phdr.p_type;
 }
 
 fn phdrFlags(phdr: abi.util.Elf64_Phdr) u32 {
     if (comptime @hasField(@TypeOf(phdr), "flags")) return @bitCast(phdr.flags);
-    return phdrFlags(phdr);
+    return phdr.p_flags;
 }
 
 fn phdrOffset(phdr: abi.util.Elf64_Phdr) u64 {
     if (comptime @hasField(@TypeOf(phdr), "offset")) return phdr.offset;
-    return phdrOffset(phdr);
+    return phdr.p_offset;
 }
 
 fn phdrVaddr(phdr: abi.util.Elf64_Phdr) u64 {
     if (comptime @hasField(@TypeOf(phdr), "vaddr")) return phdr.vaddr;
-    return phdrVaddr(phdr);
+    return phdr.p_vaddr;
 }
 
 fn phdrFilesz(phdr: abi.util.Elf64_Phdr) u64 {
     if (comptime @hasField(@TypeOf(phdr), "filesz")) return phdr.filesz;
-    return phdrFilesz(phdr);
+    return phdr.p_filesz;
 }
 
 fn phdrMemsz(phdr: abi.util.Elf64_Phdr) u64 {
     if (comptime @hasField(@TypeOf(phdr), "memsz")) return phdr.memsz;
-    return phdrMemsz(phdr);
+    return phdr.p_memsz;
 }
 
 //

@@ -1313,7 +1313,7 @@ pub const Idt = extern struct {
                         caps.printCounts();
 
                         const used_pages = pmem.usedPages();
-                        log.debug("used pages: {} ({Bi:.4})", .{
+                        log.debug("used pages: {} ({} bytes)", .{
                             used_pages, @as(usize, used_pages) * 0x1000,
                         });
                     }
