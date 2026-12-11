@@ -499,6 +499,8 @@ fn createKernelElf(
     rbtree: *std.Build.Module,
 ) !std.Build.LazyPath {
     const git_rev_run = b.addSystemCommand(&.{ "git", "rev-parse", "HEAD" });
+    // the revision must not be cached across commits
+    git_rev_run.has_side_effects = true;
     const git_rev = git_rev_run.captureStdOut(.{});
     const git_rev_mod = b.createModule(.{
         .root_source_file = git_rev,
