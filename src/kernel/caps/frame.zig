@@ -138,8 +138,11 @@ pub const Frame = struct {
         self.lock.giveOwnership();
 
         if (!self.is_physical) {
+            const readonly_zero_page = caps.readonly_zero_page.parts.page;
             for (self.chunks) |page| {
                 if (page == 0) continue;
+                // the shared read-only zero page is not owned by this frame
+                if (page == readonly_zero_page) continue;
 
                 pmem.deallocChunk(
                     .{ .parts = .{ .page = page } },
@@ -286,6 +289,7 @@ pub const Frame = struct {
         is_write: bool,
     ) error{Retry}!u32 {
         if (self.is_transient) return error.Retry;
+        if (idx >= self.chunks.len) return error.Retry;
 
         const page = self.chunks[idx];
 
@@ -470,6 +474,8 @@ pub const Frame = struct {
         trap: *arch.TrapRegs,
         thread: *caps.Thread,
     ) !UpdatePageResult {
+        if (idx >= self.chunks.len) return error.InvalidAddress;
+
         self.lock.lock();
         defer self.lock.unlock();
 

@@ -305,7 +305,10 @@ pub fn main() !void {
 fn collectAllServers(servers: *std.ArrayList(Server)) !void {
     var it = initfsd.fileIterator();
     while (it.next()) |server_binary| {
-        const elf_file = initfsd.readFile(server_binary.inode);
+        const elf_file = initfsd.readFile(server_binary.inode) catch |err| {
+            log.warn("skipping unreadable \"initfs://{s}\": {}", .{ server_binary.path, err });
+            continue;
+        };
         var elf = abi.loader.Elf.init(elf_file) catch |err| {
             log.warn("skipping invalid ELF \"initfs://{s}\": {}", .{ server_binary.path, err });
             continue;
