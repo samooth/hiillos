@@ -66,11 +66,29 @@ pub fn printInfo() void {
     }
 
     // std.Io.Writer.print;
-    log.info("usable memory: {0Bi:.4}", .{usable_memory});
-    log.info("bootloader (reclaimable) overhead: {Bi:.4}", .{reclaimable});
-    log.info("page allocator overhead: {Bi:.4}", .{overhead});
-    log.info("kernel code overhead: {Bi:.4}", .{kernel_usage});
+    log.info("usable memory: {}", .{Size{ .bytes = usable_memory }});
+    log.info("bootloader (reclaimable) overhead: {}", .{Size{ .bytes = reclaimable }});
+    log.info("page allocator overhead: {}", .{Size{ .bytes = overhead }});
+    log.info("kernel code overhead: {}", .{Size{ .bytes = kernel_usage }});
 }
+
+/// Integer-only byte size formatting: `{Bi}` in std performs f64 math, which
+/// the no-FPU kernel cannot do safely (its compiler_rt has a different ABI).
+const Size = struct {
+    bytes: usize,
+
+    fn format(self: @This(), writer: *std.Io.Writer) !void {
+        const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+        var unit: usize = 0;
+        while (self.bytes >> @intCast(10 * (unit + 1)) != 0 and unit + 1 < units.len) {
+            unit += 1;
+        }
+        const scale = @as(usize, 1) << @intCast(10 * unit);
+        const whole = self.bytes / scale;
+        const frac = (self.bytes % scale) * 10_000 / scale;
+        try writer.print("{d}.{d:0>4}{s}", .{ whole, frac, units[unit] });
+    }
+};
 
 pub fn printBits(comptime print: bool) usize {
     pmem_lock.lock();
@@ -87,16 +105,16 @@ pub fn printBits(comptime print: bool) usize {
         total_unused += unused * level.key.sizeBytes();
 
         if (print) {
-            log.info("free {Bi:.0} chunks: {}", .{
-                level.key.sizeBytes(),
+            log.info("free {} chunks: {}", .{
+                Size{ .bytes = level.key.sizeBytes() },
                 unused,
             });
         }
     }
 
     if (print) {
-        log.info("total free: {Bi:.0}B", .{
-            total_unused,
+        log.info("total free: {}", .{
+            Size{ .bytes = total_unused },
         });
     }
 
