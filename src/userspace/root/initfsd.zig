@@ -154,7 +154,8 @@ fn openFileHandler(_: void, _: u32, req: struct { u128 }) struct { Error!void, c
 }
 
 fn openFileHandlerInner(inode: u128) Error!caps.Frame {
-    const file: []const u8 = readFile(@truncate(inode));
+    const header_i = std.math.cast(usize, inode) orelse return Error.NotFound;
+    const file: []const u8 = try readFile(header_i);
 
     const frame = try caps.Frame.create(file.len, .{});
     errdefer frame.close();
@@ -164,7 +165,10 @@ fn openFileHandlerInner(inode: u128) Error!caps.Frame {
 }
 
 fn openDirHandler(_: void, _: u32, req: struct { u128 }) struct { Error!void, caps.Frame, usize } {
-    const dir = readHeader(@truncate(req.@"0"));
+    const header_i = std.math.cast(usize, req.@"0") orelse
+        return .{ Error.NotFound, .{}, 0 };
+    const dir = readHeader(header_i) catch |err|
+        return .{ err, .{}, 0 };
     const path: []const u8 = std.mem.sliceTo(&dir.name, 0);
 
     const frame, const count = openDirHandlerInner(path) catch |err|
@@ -370,22 +374,30 @@ pub fn inodeOf(header: *const TarEntryHeader) usize {
     return (header_ptr - blocks_ptr) / 512;
 }
 
-pub fn readFile(header_i: usize) []const u8 {
+pub fn readFile(header_i: usize) Error![]const u8 {
+    const header = try readHeader(header_i);
     const size = std.fmt.parseInt(usize, std.mem.sliceTo(
-        readHeader(header_i).size[0..12],
+        header.size[0..12],
         0,
     ), 8) catch 0;
     const size_blocks = if (size % 512 == 0) size / 512 else size / 512 + 1;
 
-    const bytes_blocks = tarBlocks()[header_i + 1 .. header_i + size_blocks + 1];
+    const blocks = tarBlocks();
+    const end = std.math.add(usize, header_i + 1, size_blocks) catch
+        return Error.InvalidArgument;
+    if (end > blocks.len) return Error.InvalidArgument;
+
+    const bytes_blocks = blocks[header_i + 1 .. end];
     const first_byte: [*]const u8 = @ptrCast(bytes_blocks);
     const bytes = first_byte[0..size];
 
     return bytes;
 }
 
-pub fn readHeader(header_i: usize) *const TarEntryHeader {
-    return @ptrCast(&tarBlocks()[header_i]);
+pub fn readHeader(header_i: usize) Error!*const TarEntryHeader {
+    const blocks = tarBlocks();
+    if (header_i >= blocks.len) return Error.NotFound;
+    return @ptrCast(&blocks[header_i]);
 }
 
 fn tarBlocks() []const [512]u8 {

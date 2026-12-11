@@ -219,6 +219,8 @@ fn handle_syscall(
             defer frame.deinit();
 
             trap.syscall_id = abi.sys.encode(0);
+            const frame_size: u64 = @as(u64, frame.chunk_size.sizeBytes()) * frame.chunks.len;
+            if (offset_byte >= frame_size) return Error.InvalidArgument;
             const res = frame.pageFault(
                 @truncate(offset_byte / frame.chunk_size.sizeBytes()),
                 mode == .write,
