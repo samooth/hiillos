@@ -183,6 +183,8 @@ pub const Thread = struct {
         thread: *caps.Thread,
         trap: *arch.TrapRegs,
     ) error{ Retry, NotRunning }!void {
+        if (self == thread) return error.NotRunning;
+
         proc.switchFrom(trap, thread);
 
         self.lock.lockMultiUnordered(&thread.lock);
@@ -272,6 +274,14 @@ pub const Thread = struct {
 
             // log.info("exit waiter notified", .{});
 
+            proc.ready(waiter);
+        }
+
+        // stoppers must not be left waiting when the thread exits instead of stopping
+        while (self.stop_waiters.popFirstLocked(
+            &self.lock,
+            .running,
+        )) |waiter| {
             proc.ready(waiter);
         }
     }

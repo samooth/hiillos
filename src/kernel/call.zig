@@ -438,8 +438,8 @@ fn handle_syscall(
             const proc_self = thread.proc;
 
             const handle = try thread.proc.pushCapabilityDefaultRights(proc_self);
+            // the new capability slot owns a reference; `proc_self` itself is borrowed
             proc_self.base.clone();
-            proc_self.deinit();
             trap.syscall_id = abi.sys.encode(handle);
         },
         .proc_give_cap => {
