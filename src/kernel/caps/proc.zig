@@ -80,18 +80,53 @@ pub const Process = struct {
         exited_thread: ?*caps.Thread,
     ) void {
         self.lock.lock();
-        defer self.lock.unlock();
+
+        // Re-entrancy: closing a capability below can drop the last reference
+        // of a thread, whose deinit calls back into `exit`. The process is
+        // already dead at that point, so just detach the thread and return.
+        if (self.status == .dead) {
+            if (exited_thread) |thread| {
+                _ = self.active_threads.remove(thread);
+            }
+            self.lock.unlock();
+            return;
+        }
 
         if (exited_thread) |thread| {
-            self.active_threads.remove(thread);
+            _ = self.active_threads.remove(thread);
             if (!self.active_threads.isEmpty()) {
+                self.lock.unlock();
                 return;
             }
         }
 
         self.status = .dead;
         self.exit_code = exit_code;
+        self.lock.unlock();
+
+        // Must run without the process lock: deinit of the capabilities can
+        // recursively call `exit` (guarded above) and take other locks.
         self.closeAllCaps();
+
+        // Wake threads blocked in `proc_wait`, one at a time, with the
+        // process lock released around the per-thread work to respect the
+        // lock order.
+        while (true) {
+            self.lock.lock();
+            const waiter = self.exit_waiters.popFirstLocked(&self.lock, .running);
+            self.lock.unlock();
+
+            const w = waiter orelse break;
+
+            w.exec_lock.lock();
+            w.trap.arg0 = exit_code;
+            w.exec_lock.unlock();
+
+            proc.ready(w);
+        }
+
+        self.lock.lock();
+        defer self.lock.unlock();
 
         var it = self.active_threads.iterator();
         while (it.next()) |active_thread| {

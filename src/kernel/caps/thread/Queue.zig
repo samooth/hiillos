@@ -280,6 +280,8 @@ fn popFinishLockedThread(
     std.debug.assert(thread.current_or_previous_queue_lock == self_lock);
     thread.current_or_previous_queue = null;
     thread.current_or_previous_queue_lock = null;
+    // never revive a terminal thread: it is handled by the popping caller
+    if (thread.status == .dead or thread.status == .killing) return;
     thread.status = running_status;
 }
 

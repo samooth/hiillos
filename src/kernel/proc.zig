@@ -193,19 +193,31 @@ pub fn next() *caps.Thread {
 }
 
 pub fn tryNext() ?*caps.Thread {
-    // return queue.popFirst(&queue_lock, .running);
-    queue_lock.lock();
-    defer queue_lock.unlock();
+    while (true) {
+        queue_lock.lock();
 
-    if (conf.LOG_SCHEDULER and queue.inner.size >= 2) {
-        log.debug("{} process(es) starving", .{queue.inner.size - 1});
-        var it = queue.inner.iterator();
-        while (it.next()) |n| {
-            const t: *caps.Thread.Queue.Node = @fieldParentPtr("inner", n);
-            const thread: *caps.Thread = @alignCast(@fieldParentPtr("scheduler_queue_node", t));
-            log.debug(" - {}t {}p", .{ thread.cpu_time, thread.priority });
+        if (conf.LOG_SCHEDULER and queue.inner.size >= 2) {
+            log.debug("{} process(es) starving", .{queue.inner.size - 1});
+            var it = queue.inner.iterator();
+            while (it.next()) |n| {
+                const t: *caps.Thread.Queue.Node = @fieldParentPtr("inner", n);
+                const thread: *caps.Thread = @alignCast(@fieldParentPtr("scheduler_queue_node", t));
+                log.debug(" - {}t {}p", .{ thread.cpu_time, thread.priority });
+            }
         }
-    }
 
-    return queue.popFirstLocked(&queue_lock, .running);
+        const popped = queue.popFirstLocked(&queue_lock, .running);
+        queue_lock.unlock();
+
+        const thread = popped orelse return null;
+
+        // A thread that died while queued (e.g. its process exited) must
+        // never be scheduled. Drop the queue's reference and keep looking.
+        if (thread.status == .dead) {
+            thread.deinit();
+            continue;
+        }
+
+        return thread;
+    }
 }
