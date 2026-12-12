@@ -170,10 +170,7 @@ pub const Cleanup = struct {
 
     pub fn run(self: @This()) void {
         if (self.thread) |thread| {
-            thread.lock.lock();
-            thread.onStopLocked();
-            thread.onExitLocked();
-            thread.lock.unlock();
+            thread.wakeWaiters();
             thread.deinit();
         }
     }
