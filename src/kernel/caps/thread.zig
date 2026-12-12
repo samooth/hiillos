@@ -237,52 +237,39 @@ pub const Thread = struct {
         self: *@This(),
         exit_code: usize,
     ) void {
-        // FIXME:
         self.lock.lock();
-        defer self.lock.unlock();
-
         self.status = .dead;
         self.exit_code = exit_code;
-        self.onExitLocked();
+        self.lock.unlock();
+
+        self.wakeWaiters();
     }
 
-    pub fn onStopLocked(self: *@This()) void {
-        std.debug.assert(self.lock.isLockedByMe());
-        // log.debug("thread on stop", .{});
+    /// Wakes exit and stop waiters. The thread lock is never held while taking
+    /// the run-queue lock: each waiter is popped under the lock and queued
+    /// after releasing it, which keeps the lock order acyclic.
+    pub fn wakeWaiters(self: *@This()) void {
+        while (true) {
+            self.lock.lock();
+            const is_dead = self.status == .dead;
+            // exit waiters must only be woken on a real exit, not on a stop
+            const exit_waiter = if (is_dead)
+                self.exit_waiters.popFirstLocked(&self.lock, .running)
+            else
+                null;
+            const waiter = exit_waiter orelse
+                self.stop_waiters.popFirstLocked(&self.lock, .running);
+            self.lock.unlock();
 
-        while (self.stop_waiters.popFirstLocked(
-            &self.lock,
-            .running,
-        )) |waiter| {
-            // log.info("stop waiter notified", .{});
-            proc.ready(waiter);
-        }
-    }
+            const w = waiter orelse return;
 
-    pub fn onExitLocked(self: *@This()) void {
-        std.debug.assert(self.lock.isLockedByMe());
-        // log.debug("thread on exit", .{});
+            if (exit_waiter != null) {
+                w.exec_lock.lock();
+                w.trap.arg0 = self.exit_code;
+                w.exec_lock.unlock();
+            }
 
-        const code = self.exit_code;
-        while (self.exit_waiters.popFirstLocked(
-            &self.lock,
-            .running,
-        )) |waiter| {
-            waiter.exec_lock.lock();
-            waiter.trap.arg0 = code;
-            waiter.exec_lock.unlock();
-
-            // log.info("exit waiter notified", .{});
-
-            proc.ready(waiter);
-        }
-
-        // stoppers must not be left waiting when the thread exits instead of stopping
-        while (self.stop_waiters.popFirstLocked(
-            &self.lock,
-            .running,
-        )) |waiter| {
-            proc.ready(waiter);
+            proc.ready(w);
         }
     }
 
