@@ -405,6 +405,7 @@ pub const Frame = struct {
             },
             .remap => |info| {
                 info.cleanup.run();
+                defer cleanRemapUpdates(info.updates);
 
                 // the `caps.TlbShootdown` holds a ref to this `caps.Frame`, keeping it alive
                 // the `caps.Frame` holds a ref to this thread in the transient sleep queue,
@@ -569,6 +570,16 @@ pub const Frame = struct {
         }
 
         comptime unreachable;
+    }
+
+    fn cleanRemapUpdates(updates: []*caps.Vmem) void {
+        var prev: ?*caps.Vmem = null;
+        for (updates) |vmem| {
+            if (prev == vmem) continue;
+            prev = vmem;
+            vmem.deinit();
+        }
+        caps.slab_allocator.allocator().free(updates);
     }
 
     fn collectOldMappingsLocked(
