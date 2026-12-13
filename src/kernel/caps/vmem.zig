@@ -96,6 +96,8 @@ pub const Vmem = struct {
                 const idx = self.vmem.find(self.vaddr) orelse return null;
                 const mapping = self.vmem.mappings.items[idx];
 
+                if (mapping.is_dead) return null;
+
                 if (!mapping.overlaps(self.vaddr, 1)) return null;
 
                 const offset_in_mapping = self.vaddr.raw - mapping.start().raw;
@@ -400,6 +402,16 @@ pub const Vmem = struct {
         }
         const mapping = self.mappings.items[idx];
 
+        if (!mapping.overlaps(vaddr, 1) or mapping.is_dead) {
+            self.lock.unlock();
+            return Error.NotMapped;
+        }
+
+        // The mapping stays reserved (and keeps its frame reference) until the
+        // pending TLB shootdown has completed, but it must never be re-mapped
+        // or unmapped twice in the meantime.
+        mapping.is_dead = true;
+
         // the `caps.TlbShootdown` holds a ref to this `caps.Thread`,
         // keeping it alive, so the tlb shootdown itself cannot
         // become a dangling pointer
@@ -445,8 +457,24 @@ pub const Vmem = struct {
         if (shootdown.deinit()) |this_thread| {
             @branchHint(.likely);
             std.debug.assert(this_thread == thread);
+
+            // all CPUs have acknowledged the shootdown: the stale TLB entries
+            // are gone, so the mapping can release its frame reference
+            self.lock.lock();
+            for (self.mappings.items, 0..) |same, i| {
+                if (same == mapping) {
+                    // mappings are sorted by address, so keep the order
+                    _ = self.mappings.orderedRemove(i);
+                    break;
+                }
+            }
+            self.lock.unlock();
+            mapping.deinit();
+
             proc.switchUndo(thread);
         } else {
+            // the shootdown is still pending; the dead mapping is released
+            // when the Vmem is destroyed
             return Error.Retry;
         }
     }
@@ -470,13 +498,15 @@ pub const Vmem = struct {
         const chunk_size = frame.chunk_size;
         for (self.mappings.items) |mapping| {
             if (mapping.frame != frame) continue;
+            if (mapping.is_dead) continue;
 
-            std.debug.assert(idx >= mapping.frame_first_chunk);
-            std.debug.assert(idx < mapping.frame_first_chunk + mapping.chunks);
+            if (idx < mapping.frame_first_chunk) continue;
+            const chunk_off = idx - mapping.frame_first_chunk;
+            if (chunk_off >= mapping.chunks) continue;
 
             self.hal_vmem.remove(
                 chunk_size,
-                mapping.getVaddr(),
+                mapping.getVaddr().add(@as(usize, chunk_off) * chunk_size.sizeBytes()),
                 shootdown,
             );
         }
@@ -512,6 +542,10 @@ pub const Vmem = struct {
 
         // check if it was user error
         if (!mapping.overlaps(vaddr_unaligned, 1))
+            return Error.NotMapped;
+
+        // it was unmapped while the TLB shootdown is pending
+        if (mapping.is_dead)
             return Error.NotMapped;
 
         // check if it was user error
