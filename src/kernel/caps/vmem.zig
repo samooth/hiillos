@@ -238,6 +238,20 @@ pub const Vmem = struct {
             return Error.InvalidAddress;
         }
 
+        // do every fallible step that does not own resources before creating
+        // the mapping, so a failure can not leak it (and the frame reference
+        // it takes)
+        try frame.mappings.ensureUnusedCapacity(gpa, 1);
+        try self.mappings.ensureUnusedCapacity(gpa, 1);
+
+        const old_idx = self.find(fixed_vaddr);
+        if (old_idx) |idx| {
+            const old_mapping = self.mappings.items[idx];
+            if (old_mapping.overlaps(fixed_vaddr, @as(usize, chunks) * chunk_bytes)) {
+                return Error.InvalidAddress;
+            }
+        }
+
         const mapping = try caps.Mapping.init(
             frame,
             self,
@@ -247,25 +261,21 @@ pub const Vmem = struct {
             flags,
         );
 
-        try frame.mappings.ensureUnusedCapacity(gpa, 1);
-
-        if (self.find(fixed_vaddr)) |idx| {
+        if (old_idx) |idx| {
             const old_mapping = self.mappings.items[idx];
-            if (old_mapping.overlaps(fixed_vaddr, @as(usize, chunks) * chunk_bytes)) {
-                return Error.InvalidAddress;
-            } else if (old_mapping.getVaddr().raw < fixed_vaddr.raw) {
+            if (old_mapping.getVaddr().raw < fixed_vaddr.raw) {
                 // log.debug("insert new mapping after 0x{x}", .{old_mapping.getVaddr().raw});
                 // insert new mapping
-                try self.mappings.insert(gpa, idx + 1, mapping);
+                self.mappings.insert(gpa, idx + 1, mapping) catch unreachable;
             } else {
                 // log.debug("insert new mapping before {} 0x{x}", .{ idx, old_mapping.getVaddr().raw });
                 // insert new mapping
-                try self.mappings.insert(gpa, idx, mapping);
+                self.mappings.insert(gpa, idx, mapping) catch unreachable;
             }
         } else {
             // log.debug("push new mapping", .{});
             // push new mapping
-            try self.mappings.append(gpa, mapping);
+            self.mappings.append(gpa, mapping) catch unreachable;
         }
 
         // NOTE: ensureUnusedCapacity above

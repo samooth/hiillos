@@ -94,11 +94,13 @@ pub const Thread = struct {
         from_proc.lock.unlock();
 
         caps.incCount(.thread, .{ .process = from_proc });
+        proc.threadCreated();
         return thread;
     }
 
     pub fn deinitFull(self: *@This()) void {
         caps.decCount(.thread);
+        proc.threadDestroyed();
 
         self.exit(0);
 
