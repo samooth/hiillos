@@ -587,6 +587,8 @@ pub const Frame = struct {
         self: *@This(),
         idx: u32,
     ) ![]*caps.Vmem {
+        const alloc = caps.slab_allocator.allocator();
+
         var count: usize = 0;
         for (self.mappings.items) |mapping| {
             if (idx < mapping.frame_first_chunk) continue;
@@ -596,25 +598,43 @@ pub const Frame = struct {
             count += 1;
         }
 
-        const old = try caps.slab_allocator.allocator().alloc(*caps.Vmem, count);
+        const old = try alloc.alloc(*caps.Vmem, count);
         var i: usize = 0;
         for (self.mappings.items) |mapping| {
             if (idx < mapping.frame_first_chunk) continue;
             if (idx >= mapping.frame_first_chunk + mapping.chunks) continue;
             std.debug.assert(mapping.frame == self);
 
-            mapping.vmem.base.clone();
+            // The vmem might already be in `deinitFull` (refcount 0). Never
+            // resurrect it here: `deinitFull` would still free it and this
+            // reference would dangle. Its mappings are being torn down, so
+            // there is nothing to refresh for it.
+            if (!mapping.vmem.base.tryClone()) continue;
+
             old[i] = mapping.vmem;
             i += 1;
         }
 
-        std.sort.pdq(*caps.Vmem, old, {}, struct {
+        const updates = if (i == old.len) old else b: {
+            // some vmems died while collecting: keep only the live ones
+            if (i != 0) {
+                const exact = try alloc.alloc(*caps.Vmem, i);
+                @memcpy(exact, old[0..i]);
+                alloc.free(old);
+                break :b exact;
+            }
+
+            alloc.free(old);
+            break :b try alloc.alloc(*caps.Vmem, 0);
+        };
+
+        std.sort.pdq(*caps.Vmem, updates, {}, struct {
             fn lessThanFn(_: void, lhs: *caps.Vmem, rhs: *caps.Vmem) bool {
                 return @intFromPtr(lhs) < @intFromPtr(rhs);
             }
         }.lessThanFn);
 
-        return old;
+        return updates;
     }
 
     fn transientQueueSleep(

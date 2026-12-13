@@ -107,6 +107,14 @@ pub const Object = struct {
         self.refcnt.inc();
     }
 
+    /// Like `clone`, but refuses to resurrect an object that is already in
+    /// its final `deinit`. Returns true if a new reference was taken.
+    pub fn tryClone(
+        self: *Object,
+    ) bool {
+        return self.refcnt.tryInc();
+    }
+
     pub fn deinit(
         self: *Object,
     ) void {

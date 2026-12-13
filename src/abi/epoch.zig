@@ -199,6 +199,38 @@ pub const RefCnt = struct {
             @panic("high ref count");
     }
 
+    /// Increments the refcount unless it is already zero, which means the
+    /// object is in its final `deinit` and must not be resurrected.
+    ///
+    /// Returns false if the object is being destroyed.
+    pub fn tryInc(self: *@This()) bool {
+        var count = self.refcnt.load(.monotonic);
+        while (count != 0) {
+            if (count >= MAX) @panic("too many ref counts");
+
+            if (self.refcnt.cmpxchgWeak(
+                count,
+                count + 1,
+                .acquire,
+                .monotonic,
+            )) |actual| {
+                count = actual;
+                continue;
+            }
+
+            if (conf.IS_DEBUG and count % 100 == 0) {
+                std.log.warn("a high refcount detected: {}", .{count});
+            }
+
+            if (conf.KERNEL_PANIC_ON_HIGH_REFCNT != 0 and count >= conf.KERNEL_PANIC_ON_HIGH_REFCNT)
+                @panic("high ref count");
+
+            return true;
+        }
+
+        return false;
+    }
+
     /// returns true if the item should be freed
     pub fn dec(self: *@This()) bool {
         // log.info("dec refcnt", .{});
@@ -226,6 +258,19 @@ pub const RefCnt = struct {
         return self.refcnt.load(.acquire) == 1;
     }
 };
+
+test "RefCnt.tryInc refuses to resurrect a dead object" {
+    var refcnt: RefCnt = .{};
+
+    try std.testing.expect(refcnt.tryInc());
+    try std.testing.expectEqual(@as(usize, 2), refcnt.load());
+
+    try std.testing.expect(!refcnt.dec()); // 2 -> 1
+    try std.testing.expect(refcnt.dec()); // 1 -> 0
+
+    try std.testing.expect(!refcnt.tryInc());
+    try std.testing.expectEqual(@as(usize, 0), refcnt.load());
+}
 
 pub fn RefCntHandle(comptime T: type) type {
     // a refcnt field is needed
