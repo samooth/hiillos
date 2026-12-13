@@ -37,6 +37,11 @@ pub fn initServer() !void {
     try caps.Thread.main.threadSetSigHandler(@intFromPtr(&defaultSignalHandler));
 }
 
+/// Register frame built by `defaultSignalHandler`.
+///
+/// The field order must match the push order in the handler exactly: the
+/// handler pushes registers from the highest offset to the lowest, so fields
+/// are listed in ascending memory order.
 pub const SignalRegs = extern struct {
     r15: u64 = 0,
     r14: u64 = 0,
@@ -48,14 +53,24 @@ pub const SignalRegs = extern struct {
     r8: u64 = 0,
     rbp: u64 = 0,
     rsi: u64 = 0,
+    rdi: u64 = 0,
     rdx: u64 = 0,
     rcx: u64 = 0,
     rbx: u64 = 0,
     rax: u64 = 0,
+    /// instruction pointer to resume at, written by `signalHandlerWrapper`
     return_addr: u64 = 0,
 };
 
+comptime {
+    // the asm below uses hardcoded offsets derived from this layout
+    std.debug.assert(@sizeOf(SignalRegs) == 16 * 8);
+    std.debug.assert(@offsetOf(SignalRegs, "rdi") == 10 * 8);
+    std.debug.assert(@offsetOf(SignalRegs, "return_addr") == 15 * 8);
+}
+
 pub fn defaultSignalHandler() callconv(.naked) noreturn {
+    // keep the 128 byte red zone of the interrupted code intact
     asm volatile (
         \\ subq $128, %%rsp
         \\ pushq $0
@@ -97,8 +112,9 @@ pub fn defaultSignalHandler() callconv(.naked) noreturn {
         \\ popq %%rdx
         \\ popq %%rcx
         \\ popq %%rbx
+        \\ popq %%rax
         \\ addq $136, %%rsp
-        \\ jmpq *-128(%%rsp)
+        \\ jmpq *-136(%%rsp)
         \\ 
         :
         : [f] "X" (&signalHandlerWrapper),
