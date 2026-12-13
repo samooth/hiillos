@@ -431,6 +431,7 @@ pub const Frame = struct {
                 }
 
                 const id_self = arch.cpuId();
+                std.debug.assert(main.all_cpu_locals.len <= @bitSizeOf(u256));
                 for (main.all_cpu_locals, 0..) |*_locals, i| {
                     if (i == id_self) continue; // no need to send a self IPI
                     const locals = _locals.load(.acquire) orelse continue;
