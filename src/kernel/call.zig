@@ -576,10 +576,7 @@ fn handle_syscall(
             );
             defer target_thread.deinit();
 
-            target_thread.lock.lock();
-            defer target_thread.lock.unlock();
-
-            target_thread.priority = @truncate(trap.arg1);
+            target_thread.setPriority(@truncate(trap.arg1));
             trap.syscall_id = abi.sys.encode(0);
         },
         .thread_wait => {

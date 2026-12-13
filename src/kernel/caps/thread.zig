@@ -227,6 +227,45 @@ pub const Thread = struct {
         }
     }
 
+    /// Changes the scheduler priority. If the thread is currently queued, its
+    /// queue node is reinserted so the queue stays ordered by the new key.
+    pub fn setPriority(self: *@This(), priority: u2) void {
+        while (true) {
+            self.lock.lock();
+            self.priority = priority;
+
+            const queue = self.current_or_previous_queue orelse {
+                self.lock.unlock();
+                return;
+            };
+            const queue_lock = self.current_or_previous_queue_lock.?;
+
+            // lock order is queue -> thread; try the queue while holding the
+            // thread lock and retry if another CPU owns it (it might be
+            // waiting for this thread lock, so blocking here could deadlock)
+            if (!queue_lock.tryLock()) {
+                self.lock.unlock();
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            defer queue_lock.unlock();
+            defer self.lock.unlock();
+
+            // the thread could have been dequeued or moved while the queue
+            // lock was busy
+            if (self.current_or_previous_queue != queue) return;
+
+            const node = &self.scheduler_queue_node;
+            if (node.inner.extra.isolated) return; // not actually in the tree
+
+            queue.inner.remove(&node.inner);
+            node.key.priority = priority;
+            const prev = queue.inner.put(Queue.priorityComparator, &node.inner);
+            std.debug.assert(prev == null);
+            return;
+        }
+    }
+
     pub fn exit(
         self: *@This(),
         exit_code: usize,
