@@ -181,9 +181,11 @@ pub const Frame = struct {
             offset_byte,
             self.chunk_size.sizeBytes(),
         ) catch unreachable;
+        const offset_end = std.math.add(usize, offset_byte, length) catch
+            return Error.InvalidArgument;
         const idx_end: usize = std.math.divCeil(
             usize,
-            offset_byte + length - 1,
+            offset_end,
             self.chunk_size.sizeBytes(),
         ) catch unreachable;
 

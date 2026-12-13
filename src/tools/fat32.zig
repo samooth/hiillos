@@ -411,11 +411,10 @@ fn writeFatRegion(
     for (tree.files.items) |file| {
         std.debug.assert(file.cluster >= 2);
         for (0..file.clusters) |i| {
-            const next = if (i == file.clusters)
+            const next = if (i + 1 == file.clusters)
                 last_cluster
             else
                 file.cluster + @as(u32, @intCast(i)) + 1;
-            // FIXME: thread 403056 panic: index out of bounds: index 105856, len 105856
             fat_table[file.cluster + i] = next;
         }
     }
@@ -481,7 +480,9 @@ fn writeDataRegion(
                 file.size,
             );
         }
-        const pad = info.bytes_per_cluster - entries * @sizeOf(DirEntry);
+        const dir_bytes = entries * @sizeOf(DirEntry);
+        if (dir_bytes > info.bytes_per_cluster) return error.DirectoryTooBig;
+        const pad = info.bytes_per_cluster - dir_bytes;
         // std.debug.print("dir padding {} (for {} entries bpc{})\n", .{
         //     pad, entries, info.bytes_per_cluster,
         // });
@@ -511,8 +512,8 @@ fn writeDirEntry(
 ) !u5 {
     var entry: DirEntry = .{
         .attibs = if (file_size == null) 0x10 else 0,
-        .first_cluster_high = @truncate(cluster >> 16),
-        .first_cluster_low = @truncate(cluster),
+        .first_cluster_high = if (file_size == 0) 0 else @truncate(cluster >> 16),
+        .first_cluster_low = if (file_size == 0) 0 else @truncate(cluster),
         .file_size = file_size orelse 0,
     };
     const lfn_entries = try entry.setupName(writer, basename);

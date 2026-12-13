@@ -63,7 +63,7 @@ pub fn main() !void {
     stdout_job.detach();
 
     const qemu_code = try qemu.wait();
-    if ((qemu_code == .Exited and qemu_code.Exited == 0) or qemu_code != .Exited) {
+    if (qemu_code != .Exited or qemu_code.Exited != 0) {
         return error.@"qemu error";
     }
 }
@@ -127,7 +127,7 @@ fn printHotSpots(
     address_map.sort((struct {
         entries: T,
         pub fn lessThan(self: @This(), a_index: usize, b_index: usize) bool {
-            return self.entries.get(a_index).value >= self.entries.get(b_index).value;
+            return self.entries.get(a_index).value > self.entries.get(b_index).value;
         }
     }){ .entries = entries });
 

@@ -90,7 +90,7 @@ pub const Mapping = struct {
         return mapping;
     }
 
-    pub fn eql(self: *const @This(), other: *const @This()) void {
+    pub fn eql(self: *const @This(), other: *const @This()) bool {
         return std.mem.eql(u8, std.mem.asBytes(self), std.mem.asBytes(other));
     }
 
@@ -104,20 +104,24 @@ pub const Mapping = struct {
         } } };
     }
 
+    pub fn byteLen(self: *const @This()) usize {
+        return @as(usize, self.chunks) * self.frame.chunk_size.sizeBytes();
+    }
+
     pub fn start(self: *const @This()) addr.Virt {
         return self.getVaddr();
     }
 
     pub fn end(self: *const @This()) addr.Virt {
-        return self.getVaddr().add(self.chunks * self.frame.chunk_size.sizeBytes());
+        return self.getVaddr().add(self.byteLen());
     }
 
     /// this is a `any(self AND other)`
     pub fn overlaps(self: *const @This(), vaddr: addr.Virt, bytes: usize) bool {
         const a_beg: usize = self.getVaddr().raw;
-        const a_end: usize = self.getVaddr().raw + self.chunks * self.frame.chunk_size.sizeBytes();
+        const a_end: usize = a_beg +| self.byteLen();
         const b_beg: usize = vaddr.raw;
-        const b_end: usize = vaddr.raw + bytes;
+        const b_end: usize = b_beg +| bytes;
 
         if (a_end <= b_beg)
             return false;
