@@ -284,7 +284,8 @@ fn link(
 fn linkInner(
     handler: abi.lpc.Handler(abi.VfsProtocol.LinkRequest),
 ) !void {
-    errdefer handler.req.socket.close();
+    var socket_owned = true;
+    errdefer if (socket_owned) handler.req.socket.close();
 
     const uri = try handler.req.path.getMap();
     defer uri.deinit();
@@ -305,6 +306,8 @@ fn linkInner(
     defer parent_dir.destroy();
 
     const socket_node = try SocketNode.create(parent_dir, handler.req.socket);
+    // ownership of the socket moved into the node
+    socket_owned = false;
     try parent_dir.add(path_entry, .{ .socket = socket_node });
 }
 
@@ -874,10 +877,8 @@ const DirNode = struct {
 
     /// does not take ownership of `self`
     pub fn lazyLoadLocked(self: *@This()) Error!void {
-        if (self.uninitialized) {
-            @branchHint(.cold);
-            self.uninitialized = false;
-        } else {
+        if (!self.uninitialized) {
+            @branchHint(.unlikely);
             return;
         }
 
@@ -959,6 +960,9 @@ const DirNode = struct {
 
             try self.addEntryLocked(stat, name);
         }
+
+        // only mark as loaded when everything succeeded, so a failure can be retried
+        self.uninitialized = false;
     }
 
     /// does not take ownership of `self`
