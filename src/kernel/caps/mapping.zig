@@ -29,6 +29,9 @@ pub const Mapping = struct {
     frame_first_chunk: u32,
     /// number of bytes (rounded up to chunks) mapped
     chunks: u32,
+    /// set while the mapping is being unmapped: the range stays reserved and
+    /// the frame reference is kept until the pending TLB shootdown completes
+    is_dead: bool = false,
     target: packed struct {
         /// mapping flags
         flags: abi.sys.MapFlags,
