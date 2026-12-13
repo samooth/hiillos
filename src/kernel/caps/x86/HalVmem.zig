@@ -548,6 +548,7 @@ pub const PageTable = struct {
             const next_table: *volatile @This() =
                 @ptrFromInt(addr.physPageToVirt(next.next.parts.page));
             next_table.deinit(deeper);
+            freeTable(next.next);
         }
     }
 
@@ -705,6 +706,7 @@ pub const PageTable = struct {
         if (next.usedEntryCount() != 0) return;
 
         tlb_shootdown.page_table_limbo.prepend(&next.metadata().node);
+        self.decUsedEntryCount();
         self.entries[i] = .{};
     }
 
@@ -716,6 +718,7 @@ pub const PageTable = struct {
         flags: abi.sys.MapFlags,
     ) void {
         const paddr_readonly = level.readonlyPage();
+        const was_present = self.entries[i].actually_present;
         const page_size_bytes = level.pageSize().sizeBytes();
         if (paddr_opt) |paddr| {
             std.debug.assert(paddr.isAligned(page_size_bytes));
@@ -734,7 +737,7 @@ pub const PageTable = struct {
                 flags,
             );
         }
-        self.incUsedEntryCount();
+        if (!was_present) self.incUsedEntryCount();
     }
 
     pub fn remove(
