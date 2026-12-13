@@ -200,6 +200,8 @@ pub fn deinit(self: *const HalVmem) void {
     const pml4: *volatile PageTable = @ptrFromInt(self.pml4.toHhdm().raw);
     pml4.deinit(.level4);
     freeTable(self.pml4);
+
+    caps.slab_allocator.allocator().free(self.active_pcids);
 }
 
 pub fn switchTo(self: *@This()) void {
@@ -537,12 +539,15 @@ pub const PageTable = struct {
             const next = self.getPhys(level, @intCast(i)) orelse
                 continue;
             if (next == .frame) continue;
-            if (next.next.raw == level.readonlyPage().raw) continue;
-
             if (level == .level1) unreachable;
+
+            const deeper = comptime level.deeper().?;
+            // never free the shared read-only zero page tables
+            if (next.next.raw == deeper.readonlyPage().raw) continue;
+
             const next_table: *volatile @This() =
                 @ptrFromInt(addr.physPageToVirt(next.next.parts.page));
-            next_table.deinit(level.deeper().?);
+            next_table.deinit(deeper);
         }
     }
 

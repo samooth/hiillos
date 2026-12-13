@@ -128,7 +128,7 @@ fn writePartitionTableHeader(
         .lba_current_header = info.primary.header,
         .lba_backup_header = info.secondary.header,
         .lba_start_partitions = info.partitions.first,
-        .lba_end_partitions = info.partitions.last,
+        .lba_end_partitions = info.secondary.entries.first - 1,
         .disk_guid = Guid.disk_default,
         .lba_start_entries = info.primary.entries.first,
         .num_entries = 128, // @intCast(partitions.len),
@@ -157,6 +157,7 @@ fn writeEntries(
     partitions: []const Partition,
 ) !u32 {
     comptime std.debug.assert(@sizeOf(Entry) == 128);
+    if (partitions.len > 128) return error.TooManyPartitions;
 
     var crc32: Crc32Writer = .{};
     for (partitions, 0..) |part, i| {

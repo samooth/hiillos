@@ -62,21 +62,23 @@ pub const Vmem = struct {
             vmem: *caps.Vmem,
             vaddr: addr.Virt,
             cur_frame: ?caps.Frame.DataIterator(is_write) = null,
+            /// bytes left in the current mapping
+            remaining: usize = 0,
 
             const Slice = if (is_write) []volatile u8 else []const volatile u8;
             const DataError = error{ InvalidAddress, Retry };
 
             pub fn next(self: *@This()) DataError!?Slice {
                 if (self.cur_frame) |*cur_frame| {
-                    if (try cur_frame.next()) |chunk| {
-                        // log.debug("vmem_{s} chunk.ptr={*} chunk.len={} @0x{x}", .{
-                        //     if (is_write) "write" else "read",
-                        //     chunk.ptr,
-                        //     chunk.len,
-                        //     self.vaddr.raw,
-                        // });
-                        self.vaddr.raw += chunk.len;
-                        return chunk;
+                    if (self.remaining == 0) {
+                        cur_frame.deinit();
+                        self.cur_frame = null;
+                    } else if (try cur_frame.next()) |chunk| {
+                        // never expose bytes past the end of the mapping
+                        const len = @min(chunk.len, self.remaining);
+                        self.remaining -= len;
+                        self.vaddr.raw += len;
+                        return chunk[0..len];
                     } else {
                         cur_frame.deinit();
                         self.cur_frame = null;
@@ -94,18 +96,14 @@ pub const Vmem = struct {
                 const idx = self.vmem.find(self.vaddr) orelse return null;
                 const mapping = self.vmem.mappings.items[idx];
 
-                // log.debug("Vmem.DataIterator.next mapping=0x{x}..0x{x} first={}", .{
-                //     mapping.getVaddr().raw,
-                //     mapping.getVaddr().raw + mapping.pages * 0x1000,
-                //     mapping.frame_first_page,
-                // });
+                if (!mapping.overlaps(self.vaddr, 1)) return null;
 
-                // FIXME: why wouldnt the return be null
-                if (!mapping.overlaps(self.vaddr, 1)) return error.InvalidAddress;
+                const offset_in_mapping = self.vaddr.raw - mapping.start().raw;
+                self.remaining = mapping.byteLen() - offset_in_mapping;
 
                 self.cur_frame = mapping.frame.data(
-                    self.vaddr.raw - mapping.start().raw +
-                        mapping.frame_first_chunk * mapping.frame.chunk_size.sizeBytes(),
+                    offset_in_mapping +
+                        @as(usize, mapping.frame_first_chunk) * mapping.frame.chunk_size.sizeBytes(),
                     is_write,
                 );
             }
