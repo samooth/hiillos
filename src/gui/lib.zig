@@ -152,7 +152,7 @@ pub const Rect = struct {
                 width,
             ),
             .percentage => |percentage| {
-                const px = flexible * 100 / percentage;
+                const px: u32 = @intCast(@min(@as(u64, flexible) * percentage / 100, limit));
                 result.* = allocate(
                     self.pos,
                     &allocation,
@@ -164,7 +164,11 @@ pub const Rect = struct {
                 );
             },
             .weight => |weight| {
-                const px = flexible * weight / weight_sum;
+                const px_u64 = if (weight_sum == 0)
+                    0
+                else
+                    @as(u64, flexible) * weight / weight_sum;
+                const px: u32 = @intCast(@min(px_u64, limit));
                 result.* = allocate(
                     self.pos,
                     &allocation,

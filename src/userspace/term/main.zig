@@ -180,7 +180,7 @@ fn windowEvent(sh_stdin: abi.ring.Ring(u8), ev: gui.WindowEvent) !void {
                     term.flush(false);
                 }
 
-                try sh_stdin.push(byte);
+                try sh_stdin.pushWait(byte);
             }
         },
         else => {},

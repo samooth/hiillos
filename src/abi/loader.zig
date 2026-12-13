@@ -53,11 +53,8 @@ pub fn exec(elf: []const u8) !void {
 }
 
 pub fn load(vmem: caps.Vmem, elf: []const u8) !usize {
-    const self_vmem = try caps.Vmem.self();
-    defer self_vmem.close();
-
     var loader = try Elf.init(elf);
-    const entry_addr = try loader.loadInto(self_vmem, vmem);
+    const entry_addr = try loader.loadInto(caps.Vmem.self, vmem);
     // try relocator.relocate(vmem, elf, 0);
     return entry_addr;
 }
@@ -183,8 +180,18 @@ pub const Elf = struct {
     ) !void {
         if (phdrType(phdr) != @intFromEnum(std.elf.PT.LOAD) or phdrMemsz(phdr) == 0) return;
 
-        const seg_bot = std.mem.alignBackward(usize, phdrVaddr(phdr), 0x1000);
-        const seg_top = std.mem.alignForward(usize, phdrVaddr(phdr) + phdrMemsz(phdr), 0x1000);
+        const vaddr = phdrVaddr(phdr);
+        const memsz = phdrMemsz(phdr);
+        // the file data must fit in the memory image
+        if (phdrFilesz(phdr) > memsz) return error.InvalidElf;
+        const seg_end = std.math.add(u64, vaddr, memsz) catch return error.InvalidElf;
+        const seg_end_usize = std.math.cast(usize, seg_end) orelse return error.InvalidElf;
+
+        const seg_bot = std.mem.alignBackward(usize, std.math.cast(usize, vaddr) orelse return error.InvalidElf, 0x1000);
+        const seg_top = blk: {
+            const rounded = std.math.add(usize, seg_end_usize, 0xFFF) catch return error.InvalidElf;
+            break :blk rounded & ~@as(usize, 0xFFF);
+        };
         const seg_size = seg_top - seg_bot;
 
         const flags = abi.sys.MapFlags{
@@ -197,7 +204,7 @@ pub const Elf = struct {
         const frame = try caps.Frame.create(seg_size, .{});
         defer frame.close();
 
-        const data_off = phdrVaddr(phdr) - seg_bot;
+        const data_off = vaddr - seg_bot;
         const bytes = try Elf.getProgramData(bin, phdr);
         try frame.write(data_off, bytes);
 
@@ -217,7 +224,19 @@ pub const Elf = struct {
     pub fn loadInto(self: *@This(), _: caps.Vmem, vmem: caps.Vmem) !usize {
         const phdrs = try self.getProgram();
         for (phdrs) |ph| try handleLoadableSegment(self.data, ph, vmem, self.slide);
-        return (try self.getHeader()).entry + self.slide;
+
+        const entry = (try self.getHeader()).entry;
+        if (!entryIsMapped(phdrs, entry)) return error.InvalidElf;
+        return std.math.add(usize, std.math.cast(usize, entry) orelse return error.InvalidElf, self.slide) catch return error.InvalidElf;
+    }
+
+    fn entryIsMapped(phdrs: []align(1) const abi.util.Elf64_Phdr, entry: u64) bool {
+        for (phdrs) |phdr| {
+            if (phdrType(phdr) != @intFromEnum(std.elf.PT.LOAD)) continue;
+            const vaddr = phdrVaddr(phdr);
+            if (entry >= vaddr and entry - vaddr < phdrMemsz(phdr)) return true;
+        }
+        return false;
     }
 
     pub fn ExternStructIterator(

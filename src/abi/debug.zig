@@ -211,21 +211,25 @@ pub fn getSelfDwarf(
 }
 
 fn getString(bin: []const u8, header: std.elf.Header, off: u32) []const u8 {
-    const strtab = getSectionData(
-        bin,
-        sectionsHeaders(bin, header)[header.shstrndx],
-    );
-    return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(strtab.ptr + off)), 0);
+    const shdrs = sectionsHeaders(bin, header);
+    if (header.shstrndx >= shdrs.len) return "";
+    const strtab = getSectionData(bin, shdrs[header.shstrndx]);
+    if (off >= strtab.len) return "";
+    return std.mem.sliceTo(strtab[off..], 0);
 }
 
 fn getSectionData(bin: []const u8, shdr: std.elf.Elf64_Shdr) []const u8 {
-    return bin[shdr.sh_offset..][0..shdr.sh_size];
+    if (shdr.sh_offset > bin.len) return "";
+    const len = @min(shdr.sh_size, bin.len - shdr.sh_offset);
+    return bin[shdr.sh_offset..][0..len];
 }
 
-fn sectionsHeaders(bin: []const u8, header: std.elf.Header) []const std.elf.Elf64_Shdr {
-    // FIXME: bounds checking maybe
-    const section_headers: [*]const std.elf.Elf64_Shdr = @ptrCast(@alignCast(bin.ptr + header.shoff));
-    return section_headers[0..header.shnum];
+fn sectionsHeaders(bin: []const u8, header: std.elf.Header) []align(1) const std.elf.Elf64_Shdr {
+    if (header.shoff > bin.len) return &.{};
+    const max_count = (bin.len - header.shoff) / @sizeOf(std.elf.Elf64_Shdr);
+    const count = @min(header.shnum, max_count);
+    const section_headers: [*]align(1) const std.elf.Elf64_Shdr = @ptrCast(bin.ptr + header.shoff);
+    return section_headers[0..count];
 }
 
 fn sectionFromSym(start: *const u8, end: *const u8) std.debug.Dwarf.Section {

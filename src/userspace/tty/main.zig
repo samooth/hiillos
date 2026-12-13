@@ -216,7 +216,7 @@ pub fn kbReader(stdin: abi.ring.Ring(u8)) !void {
             }
         }
 
-        try stdin.push(byte);
+        try stdin.pushWait(byte);
     }
 }
 
