@@ -55,8 +55,8 @@ pub const TIMESLICE_LIMIT_MS = 5; // 200Hz
 
 pub const IPC_BENCHMARK: bool = false;
 pub const IPC_BENCHMARK_PERFMON: bool = false;
-pub const SCHED_STRESS_TEST: bool = false;
-pub const FUTEX_STRESS_TEST: bool = false;
+pub const SCHED_STRESS_TEST: bool = config.stress;
+pub const FUTEX_STRESS_TEST: bool = config.stress_futex;
 
 // optimize mode variant names changed in Zig 0.17 (Debug -> debug, ReleaseSafe -> safe)
 pub const IS_DEBUG = if (builtin.zig_version.minor >= 17)

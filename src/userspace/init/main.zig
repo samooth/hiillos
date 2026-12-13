@@ -46,6 +46,10 @@ pub fn main() !void {
         }
     }
 
+    if (abi.conf.SCHED_STRESS_TEST) {
+        try abi.thread.spawn(prioStressTest, .{});
+    }
+
     try spinner.spinnerMain();
 }
 
@@ -53,19 +57,42 @@ fn yieldStressTest() noreturn {
     while (true) abi.thread.yield();
 }
 
-fn notifyStressTest(notify: caps.Notify) !noreturn {
+fn notifyStressTest(notify: caps.Notify) noreturn {
     defer notify.close();
-    while (true) _ = try notify.notify();
+    while (true) _ = notify.notify();
 }
 
-fn notifyWaitStressTest(notify: caps.Notify) !noreturn {
+fn notifyWaitStressTest(notify: caps.Notify) noreturn {
     defer notify.close();
-    while (true) try notify.wait();
+    while (true) notify.wait();
 }
 
-fn notifyPollStressTest(notify: caps.Notify) !noreturn {
+fn notifyPollStressTest(notify: caps.Notify) noreturn {
     defer notify.close();
-    while (true) _ = try notify.poll();
+    while (true) _ = notify.poll();
+}
+
+/// Toggles the priority of queued threads forever, exercising the
+/// remove/reinsert path of the scheduler queue.
+fn prioStressTest() noreturn {
+    var threads: [16]caps.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = caps.Thread.create(caps.Process.self) catch @panic("thread create");
+        abi.thread.spawnOptions(yieldStressTest, .{}, .{ .thread = t.* }) catch
+            @panic("thread spawn");
+    }
+
+    var i: usize = 0;
+    while (true) : (i +%= 1) {
+        for (threads, 0..) |t, j| {
+            // priorities 1/2 only: 0 would jump ahead of the other stress
+            // threads on every reinsertion and starve them
+            t.setPrio(@truncate(1 + ((i +% j) & 1))) catch |err| {
+                log.err("setPrio failed: {}", .{err});
+            };
+        }
+        abi.thread.yield();
+    }
 }
 
 var mutex: abi.lock.Futex = .{};
