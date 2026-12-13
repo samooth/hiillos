@@ -22,6 +22,8 @@ const Opts = struct {
     comp_level: u8,
     comp_threads: u8,
     fb_log: bool,
+    stress: bool,
+    stress_futex: bool,
 };
 
 fn isReleaseSmall(mode: anytype) bool {
@@ -128,6 +130,14 @@ fn options(b: *std.Build) Opts {
 
         .fb_log = b.option(bool, "fb_log",
             \\print debug logs using the framebuffer
+        ) orelse false,
+
+        .stress = b.option(bool, "stress",
+            \\enable scheduler, notify and priority stress tests in init
+        ) orelse false,
+
+        .stress_futex = b.option(bool, "stress_futex",
+            \\enable futex stress tests in init (do not combine with -Dstress)
         ) orelse false,
     };
 }
@@ -661,6 +671,8 @@ fn createAbi(b: *std.Build, opts: *const Opts) *std.Build.Module {
     const config = b.addOptions();
     config.addOption(bool, "fb_log", opts.fb_log);
     config.addOption(bool, "raw_initfs", opts.raw_initfs);
+    config.addOption(bool, "stress", opts.stress);
+    config.addOption(bool, "stress_futex", opts.stress_futex);
     mod.addOptions("config", config);
 
     const test_mod = b.createModule(.{
