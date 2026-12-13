@@ -162,7 +162,8 @@ fn timestampHandler(_: *Context, _: u32, _: void) struct { u128 } {
 fn sleepHandler(ctx: *Context, _: u32, req: struct { u128 }) struct { void } {
     ctx.dont_reply = true;
 
-    const deadline_nanos = req.@"0" + timestampNanos();
+    const deadline_nanos = std.math.add(u128, req.@"0", timestampNanos()) catch
+        std.math.maxInt(u128);
     const reply = caps.Reply.create() catch unreachable;
 
     sleepDeadline(reply, deadline_nanos);
@@ -238,7 +239,8 @@ pub fn asNanos(t: u64) u128 {
 
 pub fn elapsedNanos(from_then: u64) u128 {
     const regs = hpet_regs.?;
-    return @as(u128, regs.readMainCounter() - from_then) * regs.readSpeed() / 1_000_000;
+    const delta = regs.readMainCounter() -% from_then;
+    return @as(u128, delta) * regs.readSpeed() / 1_000_000;
 }
 
 pub fn timestampNanos() u128 {
@@ -248,13 +250,11 @@ pub fn timestampNanos() u128 {
 
 pub fn sleepDeadline(reply: caps.Reply, timestamp_nanos: u128) void {
     const regs = hpet_regs.?;
-    const _counter = timestamp_nanos * 1_000_000 / regs.readSpeed();
-    if (_counter > std.math.maxInt(u64)) {
-        @branchHint(.cold);
-        log.err("FIXME: deadline val is bigger than max main counter val", .{});
-        return;
-    }
-    const counter: u64 = @truncate(_counter);
+    const speed: u64 = regs.readSpeed();
+    std.debug.assert(speed != 0);
+    const counter_nanos = std.math.mul(u128, timestamp_nanos, 1_000_000) catch
+        std.math.maxInt(u128);
+    const counter: u64 = @intCast(@min(counter_nanos / speed, std.math.maxInt(u64)));
 
     var least_used_count: usize = std.math.maxInt(usize);
     var least_used: u8 = 0;
@@ -290,6 +290,10 @@ pub fn sleepDeadline(reply: caps.Reply, timestamp_nanos: u128) void {
 
         timer.deadlines.push(abi.mem.slab_allocator, new) catch |err| {
             log.err("lost track of timers: {}", .{err});
+            // never leave the client blocked
+            new.reply.reply(.{}) catch |reply_err| {
+                log.err("invalid reply cap: {}", .{reply_err});
+            };
         };
     } else {
         @as(*volatile u64, &regs.timer(least_used).comparator_value).* = new.deadline;

@@ -300,8 +300,18 @@ fn execElf(
         0
     else b: {
         system.lock.lock();
-        defer system.lock.unlock();
-        break :b system.processes.items[handler.stamp - 1].?.uid;
+        const idx = handler.stamp - 1;
+        const proc = if (idx < system.processes.items.len)
+            system.processes.items[idx]
+        else
+            null;
+        system.lock.unlock();
+
+        const p = proc orelse {
+            handler.reply.send(.{ .err = .permission_denied });
+            return;
+        };
+        break :b p.uid;
     };
 
     const stdio = handler.req.stdio;
@@ -389,6 +399,11 @@ fn getStdio(
     system.lock.lock();
     defer system.lock.unlock();
 
-    const proc = &system.processes.items[handler.stamp - 1].?;
+    const idx = handler.stamp - 1;
+    if (idx >= system.processes.items.len) {
+        handler.reply.send(.{ .err = .permission_denied });
+        return;
+    }
+    const proc = &system.processes.items[idx].?;
     handler.reply.send(.{ .ok = try proc.self_stdio.clone() });
 }
