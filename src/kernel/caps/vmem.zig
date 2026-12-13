@@ -446,6 +446,7 @@ pub const Vmem = struct {
 
         // tests cannot yield or do IPIs or other stuff rn
         const id_self = arch.cpuId();
+        std.debug.assert(main.all_cpu_locals.len <= @bitSizeOf(u256));
         for (main.all_cpu_locals, 0..) |*_locals, i| {
             // no need to send an IPI to self
             if (i == id_self) continue;

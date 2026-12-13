@@ -19,7 +19,7 @@ const Error = abi.sys.Error;
 var active_threads: std.atomic.Value(usize) = .init(1);
 var queue: caps.Thread.Queue = .{};
 var queue_lock: lock.TrackingSpinMutex = .{};
-var waiters: [256]Waiter = @splat(Waiter.init(null));
+var waiters: [main.max_cpus]Waiter = @splat(Waiter.init(null));
 
 const Waiter = std.atomic.Value(?*main.CpuLocalStorage);
 
@@ -194,6 +194,7 @@ pub fn next() *caps.Thread {
 
     while (true) {
         const locals = arch.cpuLocal();
+        std.debug.assert(locals.id < waiters.len);
         waiters[locals.id].store(locals, .seq_cst);
         arch.ints.wait();
 

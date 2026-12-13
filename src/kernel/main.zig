@@ -23,6 +23,11 @@ const conf = abi.conf;
 pub const std_options = logs.std_options;
 pub const panic = logs.panic;
 const Error = abi.sys.Error;
+
+/// The scheduler wait list, the per-CPU IPI bitmaps (`u256`) and the maximum
+/// xAPIC LAPIC id all assume at most this many CPUs. Booting more is refused
+/// early instead of corrupting memory later.
+pub const max_cpus: usize = 256;
 const volat = abi.util.volat;
 
 //
@@ -134,6 +139,14 @@ pub fn main() noreturn {
     // crash if bootloader is unsupported
     if (!boot.base_revision.isSupported()) {
         log.err("bootloader unsupported", .{});
+        arch.hcf();
+    }
+
+    if (arch.cpuCount() > max_cpus) {
+        log.err("too many CPUs: {} (the kernel supports at most {})", .{
+            arch.cpuCount(),
+            max_cpus,
+        });
         arch.hcf();
     }
 
