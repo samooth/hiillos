@@ -212,7 +212,8 @@ fn blit(fb: *const FbInfo, mid_x: usize, mid_y: usize) void {
             var avg_b: u16 = 0;
             inline for (0..msaa) |msaa_y| {
                 inline for (0..msaa) |msaa_x| {
-                    const px: Pixel = abi.util.bitCast(Pixel, 
+                    const px: Pixel = abi.util.bitCast(
+                        Pixel,
                         fb.buffer[(x * msaa + msaa_x) + (y * msaa + msaa_y) * FbInfo.width],
                     );
                     avg_r += px.r;
