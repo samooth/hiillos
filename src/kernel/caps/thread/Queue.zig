@@ -235,6 +235,9 @@ pub fn popFutexAddrLocked(
         fetcherComparator,
         &fetcher.inner,
     ) orelse return null;
+    // `getEntryOrLarger` can return a thread waiting on a different address
+    const found_node: *Node = @fieldParentPtr("inner", found);
+    if (found_node.key.futex_addr != futex_addr) return null;
     self.inner.remove(found);
 
     return popFinish(

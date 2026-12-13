@@ -96,7 +96,7 @@ pub const Frame = struct {
             !pmem.isInMemoryKind(paddr, size_bytes, .framebuffer) and
             !pmem.isInMemoryKind(paddr, size_bytes, null))
         {
-            log.warn("user-space tried to create a frame to memory that isn't one of: [ reserved, acpi_nvs, framebuffer ]", .{});
+            log.warn("user-space tried to create a frame to memory that isn't one of: [ reserved, acpi_nvs, framebuffer, mmio hole ]", .{});
             return Error.InvalidAddress;
         }
 

@@ -501,26 +501,33 @@ pub fn free(chunk: addr.Phys, size: usize) void {
 }
 
 pub fn isInMemoryKind(paddr: addr.Phys, size: usize, exp: ?boot.LimineMemmapType) bool {
+    const end = paddr.raw +| size;
     for (boot.memory.response.?.entries()) |entry| {
-        if (entry.ty != exp) continue;
+        const entry_end = entry.base +| entry.len;
+        if (paddr.raw < entry.base or end > entry_end) continue;
 
-        // TODO: also check if it even collides with some other entries
-
-        if (paddr.raw >= entry.base and paddr.raw + size <= entry.base + entry.len) {
-            return true;
-        }
+        const expected = exp orelse {
+            // `null` asks for memory that is not described by the memory map
+            // at all (device MMIO holes, like the LAPIC/HPET)
+            return false;
+        };
+        if (entry.ty == expected) return true;
     }
 
     return exp == null;
 }
 
-fn _alloc(_: *anyopaque, len: usize, _: std.mem.Alignment, _: usize) ?[*]u8 {
-    const paddr = alloc(len) orelse return null;
+fn _alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+    // chunks are aligned to their own size, so ask for a chunk that satisfies
+    // both the length and the requested alignment
+    const size = @max(len, alignment.toByteUnits());
+    const paddr = alloc(size) orelse return null;
     return paddr.toHhdm().toPtr([*]u8);
 }
 
-fn _resize(_: *anyopaque, buf: []u8, _: std.mem.Alignment, new_len: usize, _: usize) bool {
+fn _resize(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) bool {
     const chunk_size = abi.ChunkSize.maxAlignSize(buf.len) orelse return false;
+    if (alignment.toByteUnits() > chunk_size.sizeBytes()) return false;
     if (chunk_size.sizeBytes() >= new_len) return true;
     return false;
 }
@@ -529,10 +536,11 @@ fn _free(_: *anyopaque, buf: []u8, _: std.mem.Alignment, _: usize) void {
     free(addr.Virt.fromPtr(buf.ptr).hhdmToPhys(), buf.len);
 }
 
-fn _remap(_: *anyopaque, buf: []u8, _: std.mem.Alignment, new_len: usize, _: usize) ?[*]u8 {
+fn _remap(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) ?[*]u8 {
     // physical memory cant be remapped
 
     const chunk_size = abi.ChunkSize.maxAlignSize(buf.len) orelse return null;
+    if (alignment.toByteUnits() > chunk_size.sizeBytes()) return null;
     if (chunk_size.sizeBytes() >= new_len) return buf.ptr;
 
     return null;

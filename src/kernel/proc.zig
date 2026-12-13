@@ -26,7 +26,8 @@ const Waiter = std.atomic.Value(?*main.CpuLocalStorage);
 //
 
 pub fn init() void {
-    // the number is 1 by default, starting root makes it 2 and this drops it back to the real 1
+    // the number is 1 by default, creating the root thread makes it 2
+    // and this drops it back to the real 1
     _ = active_threads.fetchSub(1, .seq_cst);
 }
 
@@ -139,8 +140,16 @@ pub fn switchUndo(thread: *caps.Thread) void {
 /// takes ownership of the given thread pointer
 /// start the thread, if its not running
 pub fn start(thread: *caps.Thread) void {
-    _ = active_threads.fetchAdd(1, .acquire);
     ready(thread);
+}
+
+pub fn threadCreated() void {
+    _ = active_threads.fetchAdd(1, .acquire);
+}
+
+pub fn threadDestroyed() void {
+    const prev = active_threads.fetchSub(1, .release);
+    std.debug.assert(prev != 0);
 }
 
 pub fn ready(thread: *caps.Thread) void {

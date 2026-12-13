@@ -83,6 +83,8 @@ fn getSelfDwarf() !std.debug.Dwarf {
 
 fn loadSelfExe() sys.Error![]const u8 {
     if (self_exe_once.tryRun()) {
+        // store the result (even an error) and always signal completion,
+        // or every other CPU would wait forever
         self_exe = tryLoadSelfExe();
         self_exe_once.complete();
     } else {

@@ -476,12 +476,20 @@ pub fn Once(comptime Mutex: type) type {
         const Self = @This();
 
         /// try init whatever resource
-        /// false => some other CPU did it, call `wait`
+        /// false => some other CPU did it (or is doing it), call `wait`
         /// true  => this CPU is doing it, call `complete` once done
         pub fn tryRun(
             self: *Self,
         ) bool {
-            return self.entry_mutex.tryLock();
+            // already initialized
+            if (self.isReady()) return false;
+            if (!self.entry_mutex.tryLock()) return false;
+            // someone completed it while this CPU was acquiring the entry lock
+            if (self.isReady()) {
+                self.entry_mutex.unlock();
+                return false;
+            }
+            return true;
         }
 
         pub fn wait(
