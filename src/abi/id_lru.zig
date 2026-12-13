@@ -59,28 +59,29 @@ pub fn IdLru(comptime Int: type, capacity: usize) type {
         // }
 
         fn remove(self: *@This(), pcid: Int) void {
+            if (capacity == 1) return;
+
             const entry = self.entries[pcid];
             if (pcid == self.first) {
                 self.first = entry.next;
+                self.entries[self.first].prev = undefined;
             } else if (pcid == self.last) {
                 self.last = entry.prev;
+                self.entries[self.last].next = undefined;
             } else {
-                self.entries[pcid] = .{
-                    .next = entry.next,
-                    .prev = entry.prev,
-                };
+                self.entries[entry.prev].next = entry.next;
+                self.entries[entry.next].prev = entry.prev;
             }
         }
 
         fn insertLast(self: *@This(), pcid: Int) void {
+            if (capacity == 1) return;
+
             self.entries[pcid] = .{
                 .prev = self.last,
                 .next = undefined,
             };
-            self.entries[self.last] = .{
-                .prev = undefined,
-                .next = pcid,
-            };
+            self.entries[self.last].next = pcid;
             self.last = pcid;
         }
     };

@@ -45,7 +45,6 @@ pub const SharedRing = struct {
 pub fn Ring(comptime T: type) type {
     return struct {
         frame: caps.Frame,
-        self_vmem: caps.Vmem,
         capacity: usize,
         mapped_data: []volatile u8,
 
@@ -65,12 +64,13 @@ pub fn Ring(comptime T: type) type {
         pub fn fromShared(shared: SharedRing, frame_size: ?usize) !Self {
             const size_bytes = frame_size orelse try shared.frame.getSize();
 
-            if (size_bytes < sizeOf(shared.capacity))
+            // `capacity` comes from the peer: validate it without overflowing
+            const needed = sizeOfChecked(shared.capacity) orelse
+                return RingError.InvalidState;
+            if (size_bytes < needed)
                 return RingError.InvalidState;
 
-            const vmem = caps.Vmem.self;
-
-            const addr = try vmem.map(
+            const addr = try caps.Vmem.self.map(
                 shared.frame,
                 0,
                 0,
@@ -80,7 +80,6 @@ pub fn Ring(comptime T: type) type {
 
             return .{
                 .frame = shared.frame,
-                .self_vmem = vmem,
                 .capacity = shared.capacity,
                 .mapped_data = @as([*]volatile u8, @ptrFromInt(addr))[0..size_bytes],
             };
@@ -94,9 +93,8 @@ pub fn Ring(comptime T: type) type {
         }
 
         pub fn deinit(self: Self) void {
-            defer self.self_vmem.close();
             defer self.frame.close();
-            self.self_vmem.unmap(
+            caps.Vmem.self.unmap(
                 @intFromPtr(self.mapped_data.ptr),
             ) catch unreachable;
         }
@@ -107,9 +105,14 @@ pub fn Ring(comptime T: type) type {
             @alignOf(T),
         );
 
-        pub fn sizeOf(capacity: usize) usize {
-            const size_bytes_raw = storage_offset + @sizeOf(T) * capacity;
+        pub fn sizeOfChecked(capacity: usize) ?usize {
+            const storage_bytes = std.math.mul(usize, @sizeOf(T), capacity) catch return null;
+            const size_bytes_raw = std.math.add(usize, storage_offset, storage_bytes) catch return null;
             return std.mem.alignForward(usize, size_bytes_raw, 0x1000);
+        }
+
+        pub fn sizeOf(capacity: usize) usize {
+            return sizeOfChecked(capacity) orelse unreachable;
         }
 
         // pub fn capacityOf(size_bytes: usize) usize {

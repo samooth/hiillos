@@ -367,7 +367,7 @@ fn partsFromUri(uri: []const u8) Error!struct {
     log.debug("partsFromUri({s})", .{uri});
 
     if (std.mem.startsWith(u8, uri, "/")) return .{
-        .scheme = "fs:///",
+        .scheme = "fs",
         .path = uri,
     };
 

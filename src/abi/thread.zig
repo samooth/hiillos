@@ -119,8 +119,10 @@ fn handleExitResult(
             exit_fn(@truncate(result));
         },
         .error_union => {
-            const inner = result catch |err|
+            const inner = result catch |err| {
                 abi.unilog("error: {s}\n", .{@errorName(err)});
+                exit_fn(1);
+            };
             handleExitResult(exit_fn, inner);
         },
         else => @compileError(bad_fn_ret),

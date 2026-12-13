@@ -522,7 +522,8 @@ pub fn errorToInt(err: Error) u32 {
 
 pub fn intToError(i: usize) Error {
     @setEvalBranchQuota(100_000);
-    const err_enum: ErrorEnum = @enumFromInt(i);
+    const err_enum: ErrorEnum = std.enums.fromInt(ErrorEnum, i) orelse
+        return Error.UnknownError;
     switch (err_enum) {
         _ => unreachable,
         inline else => |comptime_err_enum| {
@@ -600,12 +601,11 @@ fn encodeError(err: Error) usize {
 
 pub fn decode(v: usize) Error!usize {
     const v_isize: isize = @bitCast(v);
-    const err = -v_isize;
+    if (v_isize >= 0) return v;
 
-    return switch (err) {
-        std.math.minInt(isize)...0 => v,
-        else => intToError(@intCast(err)),
-    };
+    // wrapping negation: -minInt(isize) does not fit in isize
+    const code: usize = @intCast(-%v_isize);
+    return intToError(code);
 }
 
 pub fn decodeVoid(v: usize) Error!void {
@@ -1088,7 +1088,7 @@ pub fn notifyWait(notify: u32) Error!void {
 }
 
 pub fn notifyPoll(notify: u32) Error!bool {
-    return try syscall(.notify_wait, .{notify}, .{}) != 0;
+    return try syscall(.notify_poll, .{notify}, .{}) != 0;
 }
 
 pub fn notifyNotify(notify: u32) Error!bool {
