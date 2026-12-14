@@ -95,14 +95,22 @@ pub fn pushThread(
     thread: *Thread,
     futex_addr: usize,
     queue_status: abi.sys.ThreadStatus,
+    /// if set, the thread's cpu_time is clamped to at least this value so a
+    /// woken thread cannot jump ahead of the run queue's virtual time
+    min_vruntime: ?u64,
 ) void {
     self_lock.lock();
-    const cleanup = self.pushThreadLocked(
+    thread.lock.lock();
+    if (min_vruntime) |min| {
+        thread.cpu_time = @max(thread.cpu_time, min);
+    }
+    const cleanup = self.pushLockedThreadLocked(
         self_lock,
         thread,
         futex_addr,
         queue_status,
     );
+    thread.lock.unlock();
     self_lock.unlock();
     cleanup.run();
 }
