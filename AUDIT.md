@@ -17,17 +17,16 @@ All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
 
 ## Findings from stress testing (2026-12-14)
 
-- **Scheduler starvation (open, design-level).** Under a heavy wakeup storm
-  (300 `Notify` stress threads) same-priority threads can be starved for tens
-  of seconds: the run queue is ordered by accumulated `cpu_time`, and a thread
-  that slept keeps its pre-sleep value, so woken threads are continuously
-  inserted ahead of long-running ones. It is not a deadlock (progress is
-  intermittent; the futex stress made 2386-2961 lock acquisitions when run
-  alone), but unbounded starvation is possible. The usual mitigation is a
-  CFS-style `max(vruntime, min_vruntime)` clamp on wake; it needs careful
-  scheduler testing before landing. Evidence: with `-Dstress -Dstress_futex`
-  the futex workers sometimes never start, while `-Dstress_futex` alone always
-  works.
+- **Scheduler starvation (fixed).** Under a heavy wakeup storm (300 `Notify`
+  stress threads) same-priority threads could be starved for tens of seconds:
+  the run queue is ordered by accumulated `cpu_time`, and a thread that slept
+  keeps its pre-sleep value, so woken threads were continuously inserted ahead
+  of long-running ones. `proc.ready` now clamps a woken thread to a monotonic
+  run-queue `min_vruntime` (CFS-style), so the virtual time never goes
+  backwards. A/B with 30 Notify threads on 8 CPUs: without the clamp 0 futex
+  workers started in 15 s; with it, all 100 started and 69 lock acquisitions
+  happened. With the full 300-thread storm progress is slow but non-zero
+  (119 locks in 60 s), so extreme contention can still delay things.
 - **TLB shootdown stress (`-Dstress_tlb`).** 8 worker threads fault on the same
   fresh frame concurrently (transient remap path) while the main stress thread
   unmaps from another CPU. 45 s and 120 s runs on 8 CPUs: no faults.

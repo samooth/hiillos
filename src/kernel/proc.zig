@@ -19,6 +19,12 @@ const Error = abi.sys.Error;
 var active_threads: std.atomic.Value(usize) = .init(1);
 var queue: caps.Thread.Queue = .{};
 var queue_lock: lock.TrackingSpinMutex = .{};
+/// Monotonic virtual time of the run queue. A thread that slept keeps its
+/// pre-sleep `cpu_time`, so without this a wakeup storm keeps inserting
+/// threads ahead of long-runnable ones and can starve them. Woken threads
+/// are clamped to this point (like CFS's `min_vruntime`). Protected by
+/// `queue_lock`.
+var min_vruntime: u64 = 0;
 var waiters: [main.max_cpus]Waiter = @splat(Waiter.init(null));
 
 const Waiter = std.atomic.Value(?*main.CpuLocalStorage);
@@ -153,11 +159,16 @@ pub fn threadDestroyed() void {
 }
 
 pub fn ready(thread: *caps.Thread) void {
+    queue_lock.lock();
+    const vruntime = min_vruntime;
+    queue_lock.unlock();
+
     queue.pushThread(
         &queue_lock,
         thread,
         0,
         .ready,
+        vruntime,
     );
 
     // TODO: notify the lowest priority processor
@@ -217,6 +228,10 @@ pub fn tryNext() ?*caps.Thread {
         }
 
         const popped = queue.popFirstLocked(&queue_lock, .running);
+        if (popped) |popped_thread| {
+            // the virtual time of the run queue never goes backwards
+            min_vruntime = @max(min_vruntime, popped_thread.cpu_time);
+        }
         queue_lock.unlock();
 
         const thread = popped orelse return null;
