@@ -24,6 +24,7 @@ const Opts = struct {
     fb_log: bool,
     stress: bool,
     stress_futex: bool,
+    stress_tlb: bool,
 };
 
 fn isReleaseSmall(mode: anytype) bool {
@@ -138,6 +139,10 @@ fn options(b: *std.Build) Opts {
 
         .stress_futex = b.option(bool, "stress_futex",
             \\enable futex stress tests in init (do not combine with -Dstress)
+        ) orelse false,
+
+        .stress_tlb = b.option(bool, "stress_tlb",
+            \\enable TLB shootdown stress tests in init (use several CPUs)
         ) orelse false,
     };
 }
@@ -673,6 +678,7 @@ fn createAbi(b: *std.Build, opts: *const Opts) *std.Build.Module {
     config.addOption(bool, "raw_initfs", opts.raw_initfs);
     config.addOption(bool, "stress", opts.stress);
     config.addOption(bool, "stress_futex", opts.stress_futex);
+    config.addOption(bool, "stress_tlb", opts.stress_tlb);
     mod.addOptions("config", config);
 
     const test_mod = b.createModule(.{

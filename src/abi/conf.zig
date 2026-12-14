@@ -57,6 +57,7 @@ pub const IPC_BENCHMARK: bool = false;
 pub const IPC_BENCHMARK_PERFMON: bool = false;
 pub const SCHED_STRESS_TEST: bool = config.stress;
 pub const FUTEX_STRESS_TEST: bool = config.stress_futex;
+pub const TLB_STRESS_TEST: bool = config.stress_tlb;
 
 // optimize mode variant names changed in Zig 0.17 (Debug -> debug, ReleaseSafe -> safe)
 pub const IS_DEBUG = if (builtin.zig_version.minor >= 17)

@@ -13,7 +13,38 @@ All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
 - P0-P2 patches: `f632256` ... `a718c36`.
 - P4: `zig build test` is green (18 ABI tests) and runs in CI; `minimum_zig_version` is 0.16.0 and CI pins 0.16.0.
 - Toolchain: `zig build`, `zig build test` and QEMU boot (1 and 8 CPUs) verified with Zig 0.16.0 and 0.17.0.
-- SMP stress (`-Dstress`, `-Dstress_futex`, 8 CPUs) shows no faults; the two remaining race leads (transient TLB-shootdown wake and page-table limbo) have not been reproduced.
+- SMP stress (`-Dstress`, `-Dstress_futex`, `-Dstress_tlb`, 8 CPUs) shows no faults; the two remaining race leads (transient TLB-shootdown wake and page-table limbo) have not been reproduced.
+
+## Findings from stress testing (2026-12-14)
+
+- **Scheduler starvation (open, design-level).** Under a heavy wakeup storm
+  (300 `Notify` stress threads) same-priority threads can be starved for tens
+  of seconds: the run queue is ordered by accumulated `cpu_time`, and a thread
+  that slept keeps its pre-sleep value, so woken threads are continuously
+  inserted ahead of long-running ones. It is not a deadlock (progress is
+  intermittent; the futex stress made 2386-2961 lock acquisitions when run
+  alone), but unbounded starvation is possible. The usual mitigation is a
+  CFS-style `max(vruntime, min_vruntime)` clamp on wake; it needs careful
+  scheduler testing before landing. Evidence: with `-Dstress -Dstress_futex`
+  the futex workers sometimes never start, while `-Dstress_futex` alone always
+  works.
+- **TLB shootdown stress (`-Dstress_tlb`).** 8 worker threads fault on the same
+  fresh frame concurrently (transient remap path) while the main stress thread
+  unmaps from another CPU. 45 s and 120 s runs on 8 CPUs: no faults.
+- **`zig build run` disk-image failures.** Not reproduced: builds ran dozens of
+  times without failure. Keep the retry advice.
+- **FIXME/TODO triage (`src/kernel`, `src/abi`):** 91 markers. The ones worth
+  attention first:
+  - `caps/thread.zig:400,413` - `readRegs`/`writeRegs` take the object lock
+    instead of `exec_lock`; changing it needs a caller lock audit.
+  - `caps/frame.zig:193` - `initializeRange` skips readonly zero pages, so a
+    kernel write into a lazily-mapped range could touch the shared zero page.
+  - `apic.zig:182` - I/O APIC interrupt source overrides are detected but not
+    applied (ISA IRQ -> GSI remapping).
+  - `arch/x86_64.zig:1878` - NMI/MCE interrupt race.
+  - `caps/vmem.zig:435` - TLB shootdown IPIs target every CPU instead of the
+    CPUs that actually used the address space.
+
 
 
 ## Health matrix
