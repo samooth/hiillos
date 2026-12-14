@@ -50,6 +50,10 @@ pub fn main() !void {
         try abi.thread.spawn(prioStressTest, .{});
     }
 
+    if (abi.conf.TLB_STRESS_TEST) {
+        try abi.thread.spawn(tlbStressTest, .{});
+    }
+
     try spinner.spinnerMain();
 }
 
@@ -92,6 +96,54 @@ fn prioStressTest() noreturn {
             };
         }
         abi.thread.yield();
+    }
+}
+
+const tlb_workers = 8;
+var tlb_gen = std.atomic.Value(usize).init(0);
+var tlb_done = std.atomic.Value(usize).init(0);
+var tlb_target = std.atomic.Value(usize).init(0);
+
+fn tlbWorker() noreturn {
+    var seen: usize = 0;
+    while (true) {
+        const gen = tlb_gen.load(.acquire);
+        if (gen == seen) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        seen = gen;
+
+        // all workers fault on the same chunk at once: one becomes the
+        // transient remapper and the rest sleep in the transient queue
+        const ptr: [*]volatile u8 = @ptrFromInt(tlb_target.load(.monotonic));
+        ptr[0] = 1;
+        _ = tlb_done.fetchAdd(1, .release);
+    }
+}
+
+/// Maps a fresh frame and makes many threads fault on it simultaneously,
+/// then unmaps it from another CPU. Exercises the transient remap path and
+/// cross-CPU TLB shootdowns.
+fn tlbStressTest() !noreturn {
+    const vmem = caps.Vmem.self;
+
+    for (0..tlb_workers) |_| {
+        try abi.thread.spawn(tlbWorker, .{});
+    }
+
+    while (true) {
+        const frame = try caps.Frame.create(0x1000, .{});
+        defer frame.close();
+
+        const addr = try vmem.map(frame, 0, 0, 0x1000, .{ .write = true });
+        tlb_target.store(addr, .monotonic);
+        tlb_done.store(0, .release);
+        _ = tlb_gen.fetchAdd(1, .release);
+
+        while (tlb_done.load(.acquire) != tlb_workers) std.atomic.spinLoopHint();
+
+        try vmem.unmap(addr);
     }
 }
 

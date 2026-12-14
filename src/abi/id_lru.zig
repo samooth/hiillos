@@ -86,3 +86,42 @@ pub fn IdLru(comptime Int: type, capacity: usize) type {
         }
     };
 }
+
+test "IdLru keeps every id in the list" {
+    const Lru = IdLru(u8, 4);
+    var lru = try Lru.init(std.testing.allocator);
+    defer std.testing.allocator.destroy(lru.entries);
+
+    try std.testing.expectEqual(@as(u8, 0), lru.first);
+    try std.testing.expectEqual(@as(u8, 3), lru.last);
+
+    // allocate returns the LRU id and moves it to the MRU position
+    try std.testing.expectEqual(@as(u8, 0), lru.allocate());
+    try std.testing.expectEqual(@as(u8, 1), lru.first);
+    try std.testing.expectEqual(@as(u8, 0), lru.last);
+
+    // updating an id also moves it to the MRU position
+    lru.update(2);
+    try std.testing.expectEqual(@as(u8, 2), lru.last);
+
+    // every id is handed out exactly once per capacity-sized cycle
+    for (0..4) |_| {
+        var seen = [_]bool{ false, false, false, false };
+        for (0..4) |_| {
+            const id = lru.allocate();
+            try std.testing.expect(id < 4);
+            try std.testing.expect(!seen[id]);
+            seen[id] = true;
+        }
+        for (seen) |s| try std.testing.expect(s);
+    }
+}
+
+test "IdLru with capacity one" {
+    const Lru = IdLru(u8, 1);
+    var lru = try Lru.init(std.testing.allocator);
+    defer std.testing.allocator.destroy(lru.entries);
+
+    lru.update(0);
+    try std.testing.expectEqual(@as(u8, 0), lru.allocate());
+}
