@@ -8,6 +8,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        zig: [ "0.16.0", "0.17.0" ]
     steps:
       - uses: actions/checkout@v4
       
@@ -18,7 +22,7 @@ jobs:
       
       - uses: mlugg/setup-zig@v2
         with:
-          version: 0.16.0
+          version: ${{ matrix.zig }}
       
       - run: zig build
 
@@ -26,4 +30,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4.6.2
         with:
+          name: hiillos-img-${{ matrix.zig }}
           path: ./zig-out/hiillos.img
