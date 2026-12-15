@@ -213,7 +213,10 @@ pub fn main() noreturn {
         const fail_count = @import("root").runTests();
         if (fail_count != 0) {
             log.err("{} test(s) failed", .{fail_count});
+            arch.exitQemu(2);
         }
+        log.info("all kernel tests passed", .{});
+        arch.exitQemu(1);
     }
 
     // initialize and execute the root process

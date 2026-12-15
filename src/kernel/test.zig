@@ -20,34 +20,37 @@ pub fn runTests() usize {
     for (test_fns) |test_fn| {
         if (!isBeforeAll(test_fn)) continue;
 
-        errdefer errors += 1;
-        test_fn.func() catch |err|
+        test_fn.func() catch |err| {
+            errors += 1;
             log.err("test '{s}' failed: {}", .{
                 test_fn.name,
                 err,
             });
+        };
     }
 
     for (test_fns) |test_fn| {
         if (isBeforeAll(test_fn) or isAfterAll(test_fn)) continue;
 
-        errdefer errors += 1;
-        test_fn.func() catch |err|
+        test_fn.func() catch |err| {
+            errors += 1;
             log.err("test '{s}' failed: {}", .{
                 test_fn.name,
                 err,
             });
+        };
     }
 
     for (test_fns) |test_fn| {
         if (!isAfterAll(test_fn)) continue;
 
-        errdefer errors += 1;
-        test_fn.func() catch |err|
+        test_fn.func() catch |err| {
+            errors += 1;
             log.err("test '{s}' failed: {}", .{
                 test_fn.name,
                 err,
             });
+        };
     }
 
     return errors;

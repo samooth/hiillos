@@ -17,7 +17,7 @@ jobs:
       
       - uses: awalsh128/cache-apt-pkgs-action@latest
         with:
-          packages: build-essential
+          packages: build-essential qemu-system-x86 ovmf
           version: 1.0
       
       - uses: mlugg/setup-zig@v2
@@ -27,6 +27,8 @@ jobs:
       - run: zig build
 
       - run: zig build test
+
+      - run: zig build test-kernel -Dkvm=false -Dovmf=/usr/share/ovmf/OVMF.fd
 
       - uses: actions/upload-artifact@v4.6.2
         with:

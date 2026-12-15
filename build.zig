@@ -98,7 +98,7 @@ fn options(b: *std.Build) Opts {
         // include test runner
         .testing = b.option(bool, "test",
             \\include test runner
-        ) orelse true,
+        ) orelse false,
 
         // number of SMP processors, 0 means QEMU default
         .cpus = b.option(u8, "cpus",
@@ -156,10 +156,10 @@ pub fn build(b: *std.Build) !void {
     const gui = createLibGui(b, abi);
     const rbtree = b.dependency("rbtree", .{}).module("rbtree");
     const root_bin = createRootBin(b, &opts, abi);
-    const kernel_elf = try createKernelElf(b, &opts, abi, rbtree);
+    const kernel_elf = try createKernelElf(b, &opts, abi, rbtree, opts.testing);
     const initfs_virtual_dir = try createInitfsVirtualDir(b, &opts, abi, gui, rbtree);
     const initfs_tar_zst = try createInitfsTarZst(b, &opts, initfs_virtual_dir);
-    const hiillos_img = createImg(b, &opts, kernel_elf, initfs_tar_zst, root_bin);
+    const hiillos_img = createImg(b, &opts, kernel_elf, initfs_tar_zst, root_bin, true);
 
     const check_step = b.step("check", "ZLS build check");
     check_step.dependOn(&initfs_virtual_dir.step);
@@ -168,6 +168,13 @@ pub fn build(b: *std.Build) !void {
 
     runQemuProfiler(b, &opts, kernel_elf, hiillos_img);
     runQemu(b, &opts, hiillos_img);
+
+    if (!opts.testing) {
+        // a second image with the kernel test runner, booted in QEMU
+        const test_kernel_elf = try createKernelElf(b, &opts, abi, rbtree, true);
+        const test_img = createImg(b, &opts, test_kernel_elf, initfs_tar_zst, root_bin, false);
+        runQemuTests(b, &opts, test_img);
+    }
 }
 
 fn runQemuProfiler(
@@ -198,7 +205,6 @@ fn runQemu(
     opts: *const Opts,
     hiillos_img: std.Build.LazyPath,
 ) void {
-    // run the os in qemu
     const qemu_step = b.addSystemCommand(&.{
         "qemu-system-x86_64",
         "-machine",
@@ -283,17 +289,41 @@ fn runQemu(
     run_step.dependOn(b.getInstallStep());
 }
 
+fn runQemuTests(
+    b: *std.Build,
+    opts: *const Opts,
+    hiillos_img: std.Build.LazyPath,
+) void {
+    const runner = b.addExecutable(.{
+        .name = "qemu_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/qemu_test.zig"),
+            .target = opts.native_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+
+    const run_tests = b.addRunArtifact(runner);
+    run_tests.addFileArg(hiillos_img);
+    run_tests.addArg(opts.ovmf_fd);
+    run_tests.addArg(if (opts.kvm) "kvm" else "tcg");
+
+    const test_step = b.step("test-kernel", "Run kernel unit tests in QEMU");
+    test_step.dependOn(&run_tests.step);
+}
+
 fn createImg(
     b: *std.Build,
     opts: *const Opts,
     kernel_elf: std.Build.LazyPath,
     initfs_tar_zst: std.Build.LazyPath,
     root_bin: std.Build.LazyPath,
+    install: bool,
 ) std.Build.LazyPath {
     const limine = b.dependency("limine", .{});
 
     // create virtual img root
-    const wf = b.addNamedWriteFiles("create virtual img root");
+    const wf = b.addWriteFiles();
     _ = wf.addCopyFile(kernel_elf, "boot/kernel");
     _ = wf.addCopyFile(initfs_tar_zst, "boot/initfs.tar.zst");
     _ = wf.addCopyFile(root_bin, "boot/root.bin");
@@ -314,8 +344,10 @@ fn createImg(
     run_disk_image_tool.addDirectoryArg(wf.getDirectory());
     const hiillos_img = run_disk_image_tool.addOutputFileArg("hiillos.img");
 
-    const install_img = b.addInstallFile(hiillos_img, "hiillos.img");
-    b.getInstallStep().dependOn(&install_img.step);
+    if (install) {
+        const install_img = b.addInstallFile(hiillos_img, "hiillos.img");
+        b.getInstallStep().dependOn(&install_img.step);
+    }
 
     return hiillos_img;
 }
@@ -502,7 +534,8 @@ fn generateSourcesZig(b: *std.Build) !*std.Build.Module {
         try sources_zig_contents.toOwnedSlice(),
     );
 
-    return b.addModule("sources", .{
+    // private module: createKernelElf can run twice (normal + test kernel)
+    return b.createModule(.{
         .root_source_file = sources_zig,
     });
 }
@@ -512,6 +545,7 @@ fn createKernelElf(
     opts: *const Opts,
     abi: *std.Build.Module,
     rbtree: *std.Build.Module,
+    testing: bool,
 ) !std.Build.LazyPath {
     const git_rev_run = b.addSystemCommand(&.{ "git", "rev-parse", "HEAD" });
     // the revision must not be cached across commits
@@ -522,7 +556,7 @@ fn createKernelElf(
     });
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(git_rev, .prefix, "git-rev").step);
 
-    const kernel_module = b.addModule("kernel", .{
+    const kernel_module = b.createModule(.{
         .root_source_file = b.path("src/kernel/main.zig"),
         .target = opts.kernel_target,
         .optimize = opts.optimize,
@@ -548,7 +582,7 @@ fn createKernelElf(
         },
     });
 
-    if (opts.testing) {
+    if (testing) {
         const testkernel_elf_step = b.addTest(.{
             .name = "kernel",
             // .target = target,
@@ -566,8 +600,7 @@ fn createKernelElf(
         testkernel_elf_step.root_module.addImport("kernel", kernel_module);
         addCompilerRtOverride(b, opts, testkernel_elf_step);
 
-        b.installArtifact(testkernel_elf_step);
-
+        // not installed: the normal kernel already owns zig-out/bin/kernel
         return testkernel_elf_step.getEmittedBin();
     } else {
         const kernel_elf_step = b.addExecutable(.{
