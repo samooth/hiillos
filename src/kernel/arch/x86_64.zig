@@ -227,6 +227,22 @@ pub fn outb(port: u16, byte: u8) void {
     );
 }
 
+pub fn outl(port: u16, value: u32) void {
+    asm volatile (
+        \\ outl %[value], %[port]
+        :
+        : [value] "{eax}" (value),
+          [port] "N{dx}" (port),
+    );
+}
+
+/// exits QEMU when started with `-device isa-debug-exit`.
+/// QEMU exits with the code `(code << 1) | 1`.
+pub fn exitQemu(code: u32) noreturn {
+    outl(0x501, code);
+    hcf();
+}
+
 pub fn inb(port: u16) u8 {
     return asm volatile (
         \\ inb %[port], %[byte]

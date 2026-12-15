@@ -40,6 +40,11 @@ pub const hcf = switch (builtin.target.cpu.arch) {
     else => @compileError("unsupported target"),
 };
 
+pub const exitQemu = switch (builtin.target.cpu.arch) {
+    .x86_64 => x86_64.exitQemu,
+    else => @compileError("unsupported target"),
+};
+
 pub const ints = switch (builtin.target.cpu.arch) {
     .x86_64 => x86_64.ints,
     else => @compileError("unsupported target"),
