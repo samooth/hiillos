@@ -189,8 +189,11 @@ pub const Frame = struct {
             self.chunk_size.sizeBytes(),
         ) catch unreachable;
 
+        const readonly_zero_page = caps.readonly_zero_page.parts.page;
         for (self.chunks[idx_beg..idx_end]) |*page| {
-            if (page.* != 0) continue; // FIXME: handle readonly zero pages
+            // the shared read-only zero page is not owned by this frame:
+            // a write needs a private page, just like an uninitialized chunk
+            if (page.* != 0 and page.* != readonly_zero_page) continue;
 
             const new_page = pmem.allocChunk(self.chunk_size) orelse
                 return Error.OutOfMemory;
@@ -817,3 +820,22 @@ pub const TlbShootdown = struct {
         }
     }
 };
+
+test "initialWrite replaces the readonly zero page" {
+    const frame = try Frame.init(0x1000, .{});
+    defer frame.deinit();
+
+    const zero_page = caps.readonly_zero_page.parts.page;
+    frame.chunks[0] = zero_page;
+
+    try frame.initialWrite(0, "hello");
+
+    // the chunk got a private page instead of the shared zero page
+    try std.testing.expect(frame.chunks[0] != zero_page);
+
+    // the shared zero page must not have been written to
+    const zero_page_bytes: [*]const u8 = @ptrFromInt(addr.physPageToVirt(zero_page));
+    for (zero_page_bytes[0..0x1000]) |byte| {
+        try std.testing.expect(byte == 0);
+    }
+}
