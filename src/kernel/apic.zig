@@ -75,6 +75,31 @@ var ioapic_lapics: std.ArrayList(IoApicLapic) = .empty;
 
 var ioapic_lapic_lock: lock.TrackingSpinMutex = .{};
 
+/// MADT interrupt source override: an ISA IRQ is wired to another GSI and
+/// might change polarity/trigger mode. Indexed by ISA IRQ.
+const IrqOverride = struct {
+    gsi: u32,
+    /// MADT flags: bits 0-1 polarity, bits 2-3 trigger mode
+    flags: u16 = 0,
+
+    fn apply(self: @This(), val: *IoApicRedirect) void {
+        switch (self.flags & 0b11) {
+            1 => val.pin_polarity = .active_high,
+            3 => val.pin_polarity = .active_low,
+            else => {}, // bus default or reserved
+        }
+        switch ((self.flags >> 2) & 0b11) {
+            1 => val.trigger_mode = .edge,
+            3 => val.trigger_mode = .level,
+            else => {}, // bus default or reserved
+        }
+    }
+};
+
+/// Only the boot CPU writes this in `init` (holding `ioapic_lock`);
+/// readers in `registerExternalInterrupt` hold `ioapic_lock` too.
+var irq_overrides: [0x100]?IrqOverride = @splat(null);
+
 //
 
 pub const Locals = struct {
@@ -179,8 +204,15 @@ pub fn init(madt: *const acpi.Madt) !void {
             .ioapic_interrupt_source_override => |entry| {
                 if (arch.cpuId() != 0) continue;
 
-                // FIXME: this is prob important
-                log.err("I/O APIC interrupt source override detected but not yet handled: {}", .{entry});
+                log.info("I/O APIC IRQ override: ISA IRQ {} -> GSI {} flags=0x{x}", .{
+                    entry.irq_source,
+                    entry.global_system_interrupt,
+                    entry.flags,
+                });
+                irq_overrides[entry.irq_source] = .{
+                    .gsi = entry.global_system_interrupt,
+                    .flags = entry.flags,
+                };
             },
             .ioapic_nmi_source => {}, // this might be important
             .lapic_nmis => {}, // this could be important
@@ -380,9 +412,10 @@ pub fn registerExternalInterrupt(irq: *caps.X86Irq) Error!struct {
     ioapic_lock.lock();
     defer ioapic_lock.unlock();
 
-    // FIXME: read the overrides
+    // ISA IRQs can be wired to another GSI by the firmware
+    const override = irq_overrides[irq.irq] orelse IrqOverride{ .gsi = irq.irq };
 
-    const ioapic, const low_index = findUsableRedirectEntry(irq.irq) orelse
+    const ioapic, const low_index = findUsableRedirectEntry(override.gsi) orelse
         return Error.TooManyIrqs;
     irq.base.clone();
     const lapic_id, const i, const locals = findUsableHandler(irq) orelse
@@ -397,6 +430,7 @@ pub fn registerExternalInterrupt(irq: *caps.X86Irq) Error!struct {
     var high = ioapicRead(ioapic, high_index);
 
     var val = @as(IoApicRedirect, @bitCast([2]u32{ low, high }));
+    override.apply(&val);
     val.mask = .enable;
     val.destination_mode = .physical;
     val.delivery_mode = .fixed;
@@ -819,4 +853,22 @@ fn disablePic() void {
     outb(pic2_data, 0xFF);
 
     log.info("PIC disabled", .{});
+}
+
+test "MADT irq override flags" {
+    var level_high: IoApicRedirect = @bitCast([2]u32{ 0, 0 });
+    (IrqOverride{ .gsi = 5, .flags = 0xd }).apply(&level_high);
+    try std.testing.expect(level_high.pin_polarity == .active_high);
+    try std.testing.expect(level_high.trigger_mode == .level);
+
+    var edge_low: IoApicRedirect = @bitCast([2]u32{ 0, 0 });
+    (IrqOverride{ .gsi = 0, .flags = 0x3 }).apply(&edge_low);
+    try std.testing.expect(edge_low.pin_polarity == .active_low);
+    try std.testing.expect(edge_low.trigger_mode == .edge);
+
+    // flags == 0 means "bus default": leave the entry untouched
+    var untouched: IoApicRedirect = @bitCast([2]u32{ 0, 0 });
+    (IrqOverride{ .gsi = 0 }).apply(&untouched);
+    try std.testing.expect(untouched.pin_polarity == .active_high);
+    try std.testing.expect(untouched.trigger_mode == .edge);
 }
