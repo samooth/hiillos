@@ -923,7 +923,7 @@ pub fn allocTable() Error!addr.Phys {
     defer table_pool_lock.unlock();
 
     if (table_pool.first == null) {
-        const alloc = pmem.allocChunk(.@"1MiB") orelse return Error.OutOfMemory;
+        const alloc = pmem.allocChunk(.@"1MiB") catch return Error.OutOfMemory;
         for (0..TableMetadata.tables_per_alloc) |i| {
             const table = alloc.add((i + 1) * 0x1000);
             freeTableLocked(table);

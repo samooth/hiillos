@@ -195,7 +195,7 @@ pub const Frame = struct {
             // a write needs a private page, just like an uninitialized chunk
             if (page.* != 0 and page.* != readonly_zero_page) continue;
 
-            const new_page = pmem.allocChunk(self.chunk_size) orelse
+            const new_page = pmem.allocChunk(self.chunk_size) catch
                 return Error.OutOfMemory;
             page.* = new_page.parts.page;
         }
@@ -510,7 +510,7 @@ pub const Frame = struct {
 
         if (conf.NO_LAZY_REMAP) {
             if (page_state == .uninit) {
-                const alloc = pmem.allocChunk(self.chunk_size) orelse
+                const alloc = pmem.allocChunk(self.chunk_size) catch
                     return error.OutOfMemory;
                 page.* = alloc.parts.page;
             }
@@ -538,7 +538,7 @@ pub const Frame = struct {
                 } };
             } else {
                 // easily usable - write
-                const alloc = pmem.allocChunk(self.chunk_size) orelse
+                const alloc = pmem.allocChunk(self.chunk_size) catch
                     return error.OutOfMemory;
                 page.* = alloc.parts.page;
                 return .{ .reused = .{
@@ -557,7 +557,7 @@ pub const Frame = struct {
                 @branchHint(.cold);
                 std.debug.assert(is_write);
 
-                const alloc = pmem.allocChunk(self.chunk_size) orelse
+                const alloc = pmem.allocChunk(self.chunk_size) catch
                     return error.OutOfMemory;
                 errdefer pmem.deallocChunk(alloc, self.chunk_size);
                 const old = try self.collectOldMappingsLocked(idx);

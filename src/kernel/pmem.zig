@@ -243,14 +243,13 @@ fn freelistPush(l: *std.DoublyLinkedList, new_node: *std.DoublyLinkedList.Node) 
     }
 }
 
-// FIXME: return error{OutOfMemory}!addr.Phys
-pub fn allocChunk(size: abi.ChunkSize) ?addr.Phys {
+pub fn allocChunk(size: abi.ChunkSize) error{OutOfMemory}!addr.Phys {
     pmem_lock.lock();
     defer pmem_lock.unlock();
 
-    if (debugAssertInitialized()) return null;
+    if (debugAssertInitialized()) return error.OutOfMemory;
 
-    const result = allocChunkInner(size) orelse return null;
+    const result = allocChunkInner(size) orelse return error.OutOfMemory;
     used_pages += size.sizePages();
     return result;
 }
@@ -487,7 +486,7 @@ pub fn alloc(size: usize) ?addr.Phys {
     if (size == 0) return .{ .raw = 0 };
 
     const _size = abi.ChunkSize.maxAlignSize(size) orelse return null;
-    return allocChunk(_size);
+    return allocChunk(_size) catch null;
 }
 
 pub fn free(chunk: addr.Phys, size: usize) void {

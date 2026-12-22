@@ -49,7 +49,7 @@ pub fn init() !void {
     try caps_x86.init();
 
     // initialize the dedupe lazyinit readonly zero page
-    readonly_zero_page = pmem.allocChunk(.@"4KiB") orelse return error.OutOfMemory;
+    readonly_zero_page = try pmem.allocChunk(.@"4KiB");
 
     inline for ([_]type{
         CapabilitySlot,     Process,
