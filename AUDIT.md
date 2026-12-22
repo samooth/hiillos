@@ -26,7 +26,11 @@ All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
   backwards. A/B with 30 Notify threads on 8 CPUs: without the clamp 0 futex
   workers started in 15 s; with it, all 100 started and 69 lock acquisitions
   happened. With the full 300-thread storm progress is slow but non-zero
-  (119 locks in 60 s), so extreme contention can still delay things.
+  (119 locks in 60 s). That remaining slowness is proportional-share, not
+  starvation: 300 runnable CPU-bound threads on 8 CPUs give each thread ~2.7%
+  of a CPU, so init takes ~37x longer to finish spawning; with 30 Notify
+  threads (21% share) it completes in seconds. No further scheduler change is
+  planned.
 - **TLB shootdown stress (`-Dstress_tlb`).** 8 worker threads fault on the same
   fresh frame concurrently (transient remap path) while the main stress thread
   unmaps from another CPU. 45 s and 120 s runs on 8 CPUs: no faults.

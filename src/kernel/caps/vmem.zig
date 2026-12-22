@@ -730,7 +730,9 @@ pub const Vmem = struct {
         return ok;
     }
 
-    // FIXME: this is a confusing function
+    /// Returns the index of the first mapping that ends after `vaddr`.
+    /// The mapping at that index might start after `vaddr` (a gap), so
+    /// callers must still check `overlaps`.
     pub fn find(self: *@This(), vaddr: addr.Virt) ?usize {
         // log.info("find 0x{x}", .{vaddr.raw});
         // self.dump();
