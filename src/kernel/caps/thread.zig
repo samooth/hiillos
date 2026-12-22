@@ -396,10 +396,20 @@ pub const Thread = struct {
         }
     }
 
-    pub fn readRegs(self: *@This()) abi.sys.ThreadRegs {
-        // FIXME: incorrect, the exec lock should be held not this lock
+    pub fn readRegs(self: *@This()) Error!abi.sys.ThreadRegs {
         self.lock.lock();
         defer self.lock.unlock();
+
+        // `trap` is owned by the exec lock, not by `lock`. Holding `lock`
+        // keeps the status from becoming `.running`, so the exec lock below
+        // can only be contended by a kernel path that is already using it.
+        switch (self.status) {
+            .running, .stopping, .killing => return Error.NotStopped,
+            else => {},
+        }
+
+        self.exec_lock.lock();
+        defer self.exec_lock.unlock();
 
         var regs: abi.sys.ThreadRegs = undefined;
         inline for (0..comptime abi.util.fieldCount(@typeInfo(abi.sys.ThreadRegs).@"struct")) |i| {
@@ -409,10 +419,18 @@ pub const Thread = struct {
         return regs;
     }
 
-    pub fn writeRegs(self: *@This(), regs: abi.sys.ThreadRegs) void {
-        // FIXME: incorrect, the exec lock should be held not this lock
+    pub fn writeRegs(self: *@This(), regs: abi.sys.ThreadRegs) Error!void {
         self.lock.lock();
         defer self.lock.unlock();
+
+        // see `readRegs`
+        switch (self.status) {
+            .running, .stopping, .killing => return Error.NotStopped,
+            else => {},
+        }
+
+        self.exec_lock.lock();
+        defer self.exec_lock.unlock();
 
         // only iretq preserves rcx and r11
         self.trap.return_mode = .iretq;

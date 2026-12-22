@@ -506,7 +506,7 @@ fn handle_syscall(
             );
             defer target_thread.deinit();
 
-            const regs: abi.sys.ThreadRegs = target_thread.readRegs();
+            const regs: abi.sys.ThreadRegs = try target_thread.readRegs();
             var src = copy.SliceConst.fromSingle(&regs);
             defer src.deinit();
             var dst = thread.proc.vmem.data(regs_ptr, true);
@@ -543,7 +543,7 @@ fn handle_syscall(
                 @sizeOf(abi.sys.ThreadRegs),
                 &progress,
             );
-            target_thread.writeRegs(regs);
+            try target_thread.writeRegs(regs);
             trap.syscall_id = abi.sys.encode(0);
         },
         .thread_start => {
