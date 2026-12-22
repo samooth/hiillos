@@ -171,6 +171,17 @@ pub fn swapgs() void {
     );
 }
 
+/// Swaps GS if it still points to user-space, which happens when an NMI or
+/// machine check arrives between `swapgs` and the final return to user-space.
+/// Returns true if it swapped, in which case the caller must swap back before
+/// returning.
+fn paranoidSwapgs() bool {
+    // the kernel GS base is always in the kernel half of the address space
+    const is_user = rdmsr(GS_BASE) < 0x8000_0000_0000;
+    if (is_user) swapgs();
+    return is_user;
+}
+
 pub const ints = struct {
     pub inline fn disable() void {
         asm volatile (
@@ -745,6 +756,13 @@ pub const Tss = extern struct {
         res.interrupt_stacks[0] = @sizeOf(Stack) + @intFromPtr(stack);
         stack = try pmem.page_allocator.create(Stack);
         res.interrupt_stacks[1] = @sizeOf(Stack) + @intFromPtr(stack);
+        // NMI and machine check can interrupt the kernel at any point,
+        // including while the user stack is loaded, so give them their own
+        // IST stacks
+        stack = try pmem.page_allocator.create(Stack);
+        res.interrupt_stacks[2] = @sizeOf(Stack) + @intFromPtr(stack);
+        stack = try pmem.page_allocator.create(Stack);
+        res.interrupt_stacks[3] = @sizeOf(Stack) + @intFromPtr(stack);
 
         return res;
     }
@@ -959,11 +977,16 @@ pub const Idt = extern struct {
         // non-maskable interrupt
         entries[2] = Entry.generate(struct {
             fn handler(interrupt_stack_frame: *const InterruptStackFrame) void {
+                // may have arrived between swapgs and the return to
+                // user-space: fix GS before touching any per-CPU state
+                const did_swap = paranoidSwapgs();
+                defer if (did_swap) swapgs();
+
                 if (conf.LOG_EXCEPTIONS) log.debug("non-maskable interrupt", .{});
 
                 log.info("non-maskable interrupt\nframe: {any}", .{interrupt_stack_frame});
             }
-        }).asInt();
+        }).withStack(3).asInt();
         // breakpoint
         entries[3] = Entry.generate(struct {
             fn handler(interrupt_stack_frame: *const InterruptStackFrame) void {
@@ -1232,12 +1255,15 @@ pub const Idt = extern struct {
         // machine check
         entries[18] = Entry.generate(struct {
             fn handler(interrupt_stack_frame: *const InterruptStackFrame) void {
+                const did_swap = paranoidSwapgs();
+                defer if (did_swap) swapgs();
+
                 if (conf.LOG_EXCEPTIONS) log.debug("machine check interrupt", .{});
 
                 log.err("machine check\nframe: {any}", .{interrupt_stack_frame});
                 std.debug.panic("unhandled CPU exception", .{});
             }
-        }).asInt();
+        }).withStack(4).asInt();
         // simd fp exception
         entries[19] = Entry.generate(struct {
             fn handler(interrupt_stack_frame: *const InterruptStackFrame) void {
@@ -1898,11 +1924,10 @@ pub const TrapRegs = extern struct {
                 \\ movq %%gs:{[rsp_user]d}, %%rsp
                 \\ swapgs
                 // and finally the actual sysretq
-                // FIXME: NMI,MCE interrupt race condition
+                // NMI and machine check can arrive between swapgs and
+                // sysretq: their handlers run on IST stacks and use
+                // paranoidSwapgs() to detect and undo the half-done GS swap
                 // (https://wiki.osdev.org/SYSENTER#Security_of_SYSRET)
-                // the canonical check above does not close the window
-                // between swapgs and sysretq: a proper fix needs an
-                // NMI/MCE-safe trampoline
                 \\ sysretq
                 \\ ud2
                 \\ ud2
