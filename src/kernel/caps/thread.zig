@@ -465,8 +465,13 @@ pub const Thread = struct {
         if (self.reply) |discarded| {
             @branchHint(.cold);
             self.reply = null;
-            // FIXME: exec_lock?
+
+            // the sender is blocked waiting for a reply: touching its trap
+            // frame requires its own exec lock, like every other trap access
+            discarded.exec_lock.lock();
             discarded.trap.syscall_id = abi.sys.encode(Error.NoReply);
+            discarded.exec_lock.unlock();
+
             proc.ready(discarded);
         }
     }
