@@ -28,7 +28,7 @@ pub const PcidEntry = packed struct {
         self.pcid = pcid;
     }
 
-    pub fn read(self: *@This()) ?u12 {
+    pub fn read(self: *const @This()) ?u12 {
         return if (self.is_null)
             null
         else
@@ -68,17 +68,17 @@ pub const PcidLru = struct {
             const pcid = self.lru.allocate();
             entry.write(pcid);
             arch.x86_64.flushTlbPcid(pcid);
-            self.cur_or_prev_cr3[pcid] = for_cr3;
+            @atomicStore(u32, &self.cur_or_prev_cr3[pcid], for_cr3, .release);
             return pcid;
         };
 
-        if (self.cur_or_prev_cr3[pcid] != for_cr3) {
+        if (@atomicLoad(u32, &self.cur_or_prev_cr3[pcid], .acquire) != for_cr3) {
             @branchHint(.cold);
 
             // this CPU has reused the PCID for something else
             self.lru.update(pcid);
             arch.x86_64.flushTlbPcid(pcid);
-            self.cur_or_prev_cr3[pcid] = for_cr3;
+            @atomicStore(u32, &self.cur_or_prev_cr3[pcid], for_cr3, .release);
             return pcid;
         }
 
@@ -202,6 +202,32 @@ pub fn deinit(self: *const HalVmem) void {
     freeTable(self.pml4);
 
     caps.slab_allocator.allocator().free(self.active_pcids);
+}
+
+/// Bitmap of the CPUs that may still have TLB entries for this address space.
+/// Must be called with the `Vmem` lock held so the page tables do not change.
+pub fn activeCpuBitmap(self: *const HalVmem) u256 {
+    var bitmap: u256 = 0;
+
+    for (self.active_pcids, 0..) |*entry, i| {
+        const locals = main.all_cpu_locals[i].load(.acquire) orelse continue;
+
+        // without PCIDs a context switch flushes the TLB, but a CPU might be
+        // running this address space right now: be conservative
+        const pcid_lru = if (locals.pcid_lru) |*lru| lru else return ~@as(u256, 0);
+
+        // never used this address space on that CPU => no stale entries
+        const pcid = entry.read() orelse continue;
+
+        // a PCID is only reused after flushing it: if it still maps this
+        // address space, the CPU can have stale entries
+        const cr3 = @atomicLoad(u32, &pcid_lru.cur_or_prev_cr3[pcid], .acquire);
+        if (cr3 != self.pml4.parts.page) continue;
+
+        bitmap |= @as(u256, 1) << @intCast(i);
+    }
+
+    return bitmap;
 }
 
 pub fn switchTo(self: *@This()) void {

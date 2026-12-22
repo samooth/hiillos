@@ -432,8 +432,9 @@ pub const Vmem = struct {
         const vaddr_mapping = mapping.start();
         const mapping_chunk_size = mapping.frame.chunk_size.sizeBytes();
 
-        // FIXME: save CPU LAPIC IDs for targetted TLB shootdown IPIs
-        const ipi_bitmap: u256 = ~@as(u256, 0);
+        // only send IPIs to CPUs that might still have TLB entries for this
+        // address space
+        const ipi_bitmap: u256 = self.hal_vmem.activeCpuBitmap();
 
         for (0..mapping.chunks) |chunk_idx| {
             // already checked to be in bounds
