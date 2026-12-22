@@ -1884,6 +1884,13 @@ pub const TrapRegs = extern struct {
 
                 // sysretq return
                 // decode the isf frame into a sysretq frame
+
+                // sysretq is only safe for canonical user addresses: with a
+                // non-canonical RIP the #GP would happen in ring 0 with the
+                // user stack already loaded. Fall back to the iretq path.
+                \\ movq (%%rsp), %%rcx
+                \\ shrq $47, %%rcx
+                \\ jnz 1f
                 \\ popq %%rcx
                 \\ addq $8, %%rsp
                 \\ popq %%r11
@@ -1893,6 +1900,9 @@ pub const TrapRegs = extern struct {
                 // and finally the actual sysretq
                 // FIXME: NMI,MCE interrupt race condition
                 // (https://wiki.osdev.org/SYSENTER#Security_of_SYSRET)
+                // the canonical check above does not close the window
+                // between swapgs and sysretq: a proper fix needs an
+                // NMI/MCE-safe trampoline
                 \\ sysretq
                 \\ ud2
                 \\ ud2
