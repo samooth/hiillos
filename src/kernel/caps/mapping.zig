@@ -137,3 +137,23 @@ pub const Mapping = struct {
         return self.chunks == 0;
     }
 };
+
+test "Mapping.overlaps across 4GiB" {
+    const frame = try caps.Frame.init(0x1000, .{});
+    defer frame.deinit();
+
+    var mapping: Mapping = undefined;
+    mapping.frame = frame;
+    mapping.chunks = 1;
+    // starts at 0xFFFFF000, just below 4 GiB
+    mapping.target = .{ .flags = .{}, .page = 0xFFFFF };
+
+    // the mapping ends at 0x1_0000_0000: with 32-bit arithmetic it would
+    // wrap to zero and this would not overlap
+    try std.testing.expect(mapping.overlaps(.{ .raw = 0xFFFF_F800 }, 0x800));
+
+    // touching ranges do not overlap
+    try std.testing.expect(!mapping.overlaps(.{ .raw = 0 }, 0xFFFF_F000));
+    try std.testing.expect(!mapping.overlaps(.{ .raw = 0xFFFF_E000 }, 0x1000));
+    try std.testing.expect(!mapping.overlaps(.{ .raw = 0x1_0000_0000 }, 0x1000));
+}

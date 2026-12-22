@@ -839,3 +839,14 @@ test "initialWrite replaces the readonly zero page" {
         try std.testing.expect(byte == 0);
     }
 }
+
+test "forceInitialize rejects overflowing ranges" {
+    const frame = try Frame.init(0x1000, .{});
+    defer frame.deinit();
+
+    if (frame.forceInitialize(std.math.maxInt(usize), 0x1000)) |_| {
+        try std.testing.expect(false);
+    } else |err| {
+        try std.testing.expect(err == Error.InvalidArgument);
+    }
+}

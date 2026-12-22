@@ -232,3 +232,47 @@ pub const Virt = packed union {
         return self.raw == 0;
     }
 };
+
+test "Virt.fromUser rejects kernel addresses" {
+    _ = try Virt.fromUser(0);
+    _ = try Virt.fromUser(0x7FFF_FFFF_FFFF);
+
+    inline for (.{ 0x8000_0000_0000, 0xFFFF_8000_0000_0000 }) |bad| {
+        if (Virt.fromUser(bad)) |_| {
+            try std.testing.expect(false);
+        } else |err| {
+            try std.testing.expect(err == Error.InvalidAddress);
+        }
+    }
+}
+
+test "Virt and Phys parts round-trip" {
+    const v: Virt = .{ .raw = 0x1_2345_6789 };
+    try std.testing.expect(v.parts.offset == 0x789);
+    try std.testing.expect(v.parts.page.index == 0x123456);
+    try std.testing.expect(v.parts._extra == 0);
+
+    const p: Phys = .{ .raw = 0x1234_5678 };
+    try std.testing.expect(p.parts.offset == 0x678);
+    try std.testing.expect(p.parts.page == 0x12345);
+}
+
+test "Virt alignment and distance" {
+    const v: Virt = .{ .raw = 0x1234 };
+    try std.testing.expect(!v.isAligned(0x1000));
+    try std.testing.expect(v.alignForward(0x1000).raw == 0x2000);
+    try std.testing.expect(v.alignBackward(0x1000).raw == 0x1000);
+
+    const a: Virt = .{ .raw = 0x1000 };
+    const b: Virt = .{ .raw = 0x3000 };
+    try std.testing.expect(Virt.distance(a, b) == 0x2000);
+    try std.testing.expect(Virt.distancePages(a, b) == 2);
+
+    try std.testing.expect(a.add(0x2000).raw == b.raw);
+    try std.testing.expect(b.sub(0x2000).raw == a.raw);
+}
+
+test "Phys.toHhdm round-trips" {
+    const phys: Phys = .{ .raw = 0x1000 };
+    try std.testing.expect(phys.toHhdm().hhdmToPhys().raw == phys.raw);
+}

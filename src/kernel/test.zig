@@ -15,6 +15,8 @@ pub fn runTests() usize {
     // help the LSP
     const test_fns: []const std.builtin.TestFn = builtin.test_functions;
 
+    log.info("running {} kernel test(s)", .{test_fns.len});
+
     var errors: usize = 0;
 
     for (test_fns) |test_fn| {
