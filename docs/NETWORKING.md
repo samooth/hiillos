@@ -1,6 +1,7 @@
 # Networking subsystem plan
 
-Status: planned (design only, nothing implemented yet).
+Status: M0 done (`src/abi/net.zig`: address/packet types, checksums, socket
+protocol skeleton and unit tests). Next: M1, the e1000e driver server.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol
