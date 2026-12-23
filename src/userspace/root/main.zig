@@ -272,6 +272,20 @@ pub fn main() !void {
         .type = .frame,
         .given = 1,
     };
+    // the network driver also enumerates PCI, with its own mcfg resource
+    // (a frame import can only be granted once per resource name)
+    const net_mcfg_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.net.mcfg" ++ abi.util.repeat(u8, 83, 0)).*);
+    net_mcfg_entry.value_ptr.* = .{
+        .handle = boot_info.mcfg.cap,
+        .type = .frame,
+        .given = 1,
+    };
+    const net_mcfg_info_entry = try resources.getOrPut(abi.mem.slab_allocator, ("hiillos.net.mcfg_info" ++ abi.util.repeat(u8, 78, 0)).*);
+    net_mcfg_info_entry.value_ptr.* = .{
+        .handle = boot_info.mcfg_info.cap,
+        .type = .frame,
+        .given = 1,
+    };
 
     // find all critical system servers in the initfs
     try collectAllServers(&servers);

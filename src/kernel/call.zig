@@ -250,6 +250,38 @@ fn handle_syscall(
                 log.info(" - 0x{x}", .{p});
             }
         },
+        .frame_create_physical => {
+            const paddr: addr.Phys = .{ .raw = trap.arg0 };
+            const size_bytes = trap.arg1;
+            const frame = try caps.Frame.initPhysical(paddr, size_bytes);
+            errdefer frame.deinit();
+
+            const handle = try thread.proc.pushCapabilityDefaultRights(frame);
+            trap.syscall_id = abi.sys.encode(handle);
+        },
+        .frame_get_phys => {
+            const frame: *caps.Frame = try thread.proc.getCapabilityAs(
+                @truncate(trap.arg0),
+                .frame,
+                .{},
+            );
+            defer frame.deinit();
+
+            frame.lock.lock();
+            defer frame.lock.unlock();
+
+            // only a fully initialized, physically contiguous frame can be
+            // used for DMA: the base address alone is not enough otherwise
+            const first = frame.chunks[0];
+            if (first == 0) return Error.InvalidArgument;
+            for (frame.chunks, 0..) |chunk, i| {
+                const expected = first + @as(u32, @intCast(i)) * frame.chunk_size.sizePages();
+                if (chunk != expected) return Error.InvalidAddress;
+            }
+
+            trap.syscall_id = abi.sys.encode(0);
+            trap.arg0 = @as(usize, first) * 0x1000;
+        },
 
         .vmem_create => {
             const vmem = try caps.Vmem.init();

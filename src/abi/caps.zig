@@ -371,6 +371,17 @@ pub const Frame = extern struct {
         return try sys.frameGetSize(self.cap);
     }
 
+    /// maps a physical memory region (device MMIO, reserved memory)
+    pub fn createPhysical(paddr: usize, size_bytes: usize) sys.Error!@This() {
+        const cap = try sys.frameCreatePhysical(paddr, size_bytes);
+        return .{ .cap = cap };
+    }
+
+    /// physical base address of the frame, for device DMA
+    pub fn getPhysAddr(self: @This()) sys.Error!usize {
+        return try sys.frameGetPhys(self.cap);
+    }
+
     pub fn read(this: @This(), _offset_byte: usize, _dst: []u8) sys.Error!void {
         var offset_byte = _offset_byte;
         var dst = _dst;

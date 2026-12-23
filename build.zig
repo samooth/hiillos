@@ -25,6 +25,7 @@ const Opts = struct {
     stress: bool,
     stress_futex: bool,
     stress_tlb: bool,
+    net: bool,
 };
 
 fn isReleaseSmall(mode: anytype) bool {
@@ -144,6 +145,10 @@ fn options(b: *std.Build) Opts {
         .stress_tlb = b.option(bool, "stress_tlb",
             \\enable TLB shootdown stress tests in init (use several CPUs)
         ) orelse false,
+
+        .net = b.option(bool, "net",
+            \\add an e1000e NIC to QEMU (user mode networking)
+        ) orelse false,
     };
 }
 
@@ -235,6 +240,13 @@ fn runQemu(
 
     if (opts.sound) {
         qemu_step.addArgs(&.{ "-device", "virtio-sound" });
+    }
+
+    if (opts.net) {
+        qemu_step.addArgs(&.{
+            "-netdev", "user,id=n0",
+            "-device", "e1000e,netdev=n0",
+        });
     }
 
     if (opts.kvm) {

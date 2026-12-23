@@ -1,7 +1,9 @@
 # Networking subsystem plan
 
-Status: M0 done (`src/abi/net.zig`: address/packet types, checksums, socket
-protocol skeleton and unit tests). Next: M1, the e1000e driver server.
+Status: M0 and M1 done. `src/abi/net.zig` has the packet types and socket
+protocol skeleton, and `src/userspace/net_e1000/` is a working e1000e driver
+server (PCI enumeration, BAR mapping, IRQ, DMA rings, RX/TX). Next: M2, the
+protocol stack (Ethernet + ARP + IPv4 + ICMP + `ping`).
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol

@@ -29,6 +29,10 @@ pub const Id = enum(usize) {
     frame_dummy_access,
     /// print all page indices to serial output
     frame_dump,
+    /// create a `Frame` for a physical memory region (device MMIO)
+    frame_create_physical,
+    /// get the physical base address of a `Frame` (needed for DMA)
+    frame_get_phys,
 
     /// create a new `Vmem` object that handles a single virtual address space
     vmem_create,
@@ -803,6 +807,20 @@ pub fn frameGetSize(frame: u32) Error!usize {
     var size: usize = undefined;
     _ = try syscall(.frame_get_size, .{frame}, .{&size});
     return size;
+}
+
+pub fn frameCreatePhysical(paddr: usize, size_bytes: usize) Error!u32 {
+    return @intCast(try syscall(
+        .frame_create_physical,
+        .{ paddr, size_bytes },
+        .{},
+    ));
+}
+
+pub fn frameGetPhys(frame: u32) Error!usize {
+    var phys: usize = undefined;
+    _ = try syscall(.frame_get_phys, .{frame}, .{&phys});
+    return phys;
 }
 
 pub fn frameRead(
