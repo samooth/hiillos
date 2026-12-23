@@ -486,94 +486,117 @@ pub const Frame = struct {
         self.lock.lock();
         defer self.lock.unlock();
 
-        if (self.is_transient) {
-            @branchHint(.cold);
-            const cleanup = self.transientQueueSleep(trap, thread);
-            return .{ .is_transient = .{
-                .cleanup = cleanup,
-            } };
-        }
-
-        const page = &self.chunks[idx];
-
-        const readonly_page: addr.Phys = caps.readonly_zero_page;
-        const current_page: addr.Phys = .{ .parts = .{
-            .page = page.*,
-        } };
-
-        const page_state = if (current_page.isNull())
-            PageState.uninit
-        else if (current_page.raw == readonly_page.raw)
-            PageState.readonly_zero
-        else
-            PageState.init;
-
-        if (conf.NO_LAZY_REMAP) {
-            if (page_state == .uninit) {
-                const alloc = pmem.allocChunk(self.chunk_size) catch
-                    return error.OutOfMemory;
-                page.* = alloc.parts.page;
-            }
-
-            return .{ .reused = .{
-                .page = .{ .parts = .{ .page = page.* } },
-                .page_state = .init,
-            } };
-        }
-
-        switch (page_state) {
-            .init => {
-                // already usable
-                return .{ .reused = .{
-                    .page = current_page,
-                    .page_state = .init,
-                } };
-            },
-            .uninit => if (!is_write) {
-                // easily usable - read zeroes
-                page.* = readonly_page.parts.page;
-                return .{ .reused = .{
-                    .page = readonly_page,
-                    .page_state = .readonly_zero,
-                } };
-            } else {
-                // easily usable - write
-                const alloc = pmem.allocChunk(self.chunk_size) catch
-                    return error.OutOfMemory;
-                page.* = alloc.parts.page;
-                return .{ .reused = .{
-                    .page = alloc,
-                    .page_state = .init,
-                } };
-            },
-            .readonly_zero => if (!is_write) {
-                // already usable - read only
-                return .{ .reused = .{
-                    .page = current_page,
-                    .page_state = .readonly_zero,
-                } };
-            } else {
-                // worst case - remap as write
+        while (true) {
+            if (self.is_transient) {
                 @branchHint(.cold);
-                std.debug.assert(is_write);
 
-                const alloc = pmem.allocChunk(self.chunk_size) catch
-                    return error.OutOfMemory;
-                errdefer pmem.deallocChunk(alloc, self.chunk_size);
-                const old = try self.collectOldMappingsLocked(idx);
+                // Save the thread state before it can be woken: a waker must
+                // never see a half-written trap, so switch from first and
+                // only then enqueue. The frame lock is released meanwhile and
+                // the re-check below keeps the wakeup race closed.
+                self.lock.unlock();
+                proc.switchFrom(trap, thread);
+                self.lock.lock();
 
-                page.* = alloc.parts.page;
-                self.is_transient = true;
-                const cleanup = self.transientQueueSleep(trap, thread);
+                if (!self.is_transient) {
+                    // the remap finished while switching: don't sleep,
+                    // just retry the fault
+                    proc.switchUndo(thread);
+                    continue;
+                }
 
-                return .{ .remap = .{
-                    .updates = old,
+                const cleanup = self.transient_sleep_queue.pushThreadLocked(
+                    &self.lock,
+                    thread,
+                    0,
+                    .waiting,
+                );
+                return .{ .is_transient = .{
                     .cleanup = cleanup,
                 } };
-            },
-        }
+            }
 
-        comptime unreachable;
+            const page = &self.chunks[idx];
+
+            const readonly_page: addr.Phys = caps.readonly_zero_page;
+            const current_page: addr.Phys = .{ .parts = .{
+                .page = page.*,
+            } };
+
+            const page_state = if (current_page.isNull())
+                PageState.uninit
+            else if (current_page.raw == readonly_page.raw)
+                PageState.readonly_zero
+            else
+                PageState.init;
+
+            if (conf.NO_LAZY_REMAP) {
+                if (page_state == .uninit) {
+                    const alloc = pmem.allocChunk(self.chunk_size) catch
+                        return error.OutOfMemory;
+                    page.* = alloc.parts.page;
+                }
+
+                return .{ .reused = .{
+                    .page = .{ .parts = .{ .page = page.* } },
+                    .page_state = .init,
+                } };
+            }
+
+            switch (page_state) {
+                .init => {
+                    // already usable
+                    return .{ .reused = .{
+                        .page = current_page,
+                        .page_state = .init,
+                    } };
+                },
+                .uninit => if (!is_write) {
+                    // easily usable - read zeroes
+                    page.* = readonly_page.parts.page;
+                    return .{ .reused = .{
+                        .page = readonly_page,
+                        .page_state = .readonly_zero,
+                    } };
+                } else {
+                    // easily usable - write
+                    const alloc = pmem.allocChunk(self.chunk_size) catch
+                        return error.OutOfMemory;
+                    page.* = alloc.parts.page;
+                    return .{ .reused = .{
+                        .page = alloc,
+                        .page_state = .init,
+                    } };
+                },
+                .readonly_zero => if (!is_write) {
+                    // already usable - read only
+                    return .{ .reused = .{
+                        .page = current_page,
+                        .page_state = .readonly_zero,
+                    } };
+                } else {
+                    // worst case - remap as write
+                    @branchHint(.cold);
+                    std.debug.assert(is_write);
+
+                    const alloc = pmem.allocChunk(self.chunk_size) catch
+                        return error.OutOfMemory;
+                    errdefer pmem.deallocChunk(alloc, self.chunk_size);
+                    const old = try self.collectOldMappingsLocked(idx);
+
+                    page.* = alloc.parts.page;
+                    self.is_transient = true;
+                    const cleanup = self.transientQueueSleep(trap, thread);
+
+                    return .{ .remap = .{
+                        .updates = old,
+                        .cleanup = cleanup,
+                    } };
+                },
+            }
+
+            comptime unreachable;
+        }
     }
 
     fn cleanRemapUpdates(updates: []*caps.Vmem) void {

@@ -187,6 +187,11 @@ pub fn init(madt: *const acpi.Madt) !void {
 
     var lapic_addr: u64 = madt.lapic_addr;
 
+    // NMI source entries are collected and programmed after the loop,
+    // because the I/O APIC they refer to might appear later in the MADT.
+    var ioapic_nmi_sources: std.ArrayList(IoApicNmi) = .empty;
+    defer ioapic_nmi_sources.deinit(gpa);
+
     var it = madt.iterator();
     while (it.next()) |anyentry| {
         switch (anyentry) {
@@ -217,10 +222,13 @@ pub fn init(madt: *const acpi.Madt) !void {
             .ioapic_nmi_source => |entry| {
                 if (arch.cpuId() != 0) continue;
 
-                log.info("I/O APIC NMI source: GSI {} nmi_source {} flags=0x{x}", .{
+                log.info("I/O APIC NMI source: GSI {} flags=0x{x}", .{
                     entry.global_system_interrupt,
-                    entry.nmi_source,
                     entry.flags,
+                });
+                try ioapic_nmi_sources.append(gpa, .{
+                    .gsi = entry.global_system_interrupt,
+                    .flags = entry.flags,
                 });
             },
             .lapic_nmis => |entry| {
@@ -241,6 +249,13 @@ pub fn init(madt: *const acpi.Madt) !void {
 
     if (arch.cpuId() == 0)
         log.info("found Local APIC addr: 0x{x}", .{lapic_addr});
+
+    if (arch.cpuId() == 0) {
+        for (ioapic_nmi_sources.items) |nmi| {
+            programIoApicNmi(nmi.gsi, nmi.flags);
+        }
+    }
+
     const locals = arch.cpuLocal();
 
     const cpu_features = arch.CpuFeatures.read();
@@ -523,6 +538,56 @@ fn ioapicRead(ioapic: *IoApicRegs, reg: u32) u32 {
 fn ioapicWrite(ioapic: *IoApicRegs, reg: u32, val: u32) void {
     ioapic.register_select.write(reg);
     ioapic.register_data.write(val);
+}
+
+const IoApicNmi = struct {
+    gsi: u32,
+    flags: u16,
+};
+
+/// Programs a redirection entry as an NMI source (edge triggered, delivered
+/// to the boot processor's local APIC).
+fn programIoApicNmi(gsi: u32, flags: u16) void {
+    for (ioapics.items) |ioapic| {
+        const min = ioapic.global_system_interrupt_base;
+        const max = @as(IoApicVer, @bitCast(ioapicRead(ioapic.addr, 1))).num_irqs_minus_one + 1 + min;
+        if (gsi < min or gsi >= max) continue;
+
+        const low_index = 0x10 + (gsi - min) * 2;
+        const high_index = low_index + 1;
+
+        var val = @as(IoApicRedirect, @bitCast([2]u32{
+            ioapicRead(ioapic.addr, low_index),
+            ioapicRead(ioapic.addr, high_index),
+        }));
+        val.vector = 2; // the NMI vector
+        val.delivery_mode = .nmi;
+        val.destination_mode = .physical;
+        val.destination_apic_id = @truncate(arch.cpuLocal().lapic_id);
+        val.trigger_mode = .edge;
+        val.mask = .enable;
+        val._reserved0 = 0;
+        val._reserved1 = 0;
+
+        // only the polarity is meaningful for an NMI
+        switch (flags & 0b11) {
+            1 => val.pin_polarity = .active_high,
+            3 => val.pin_polarity = .active_low,
+            else => {},
+        }
+
+        const parts: [2]u32 = @bitCast(val);
+        ioapicWrite(ioapic.addr, high_index, parts[1]);
+        ioapicWrite(ioapic.addr, low_index, parts[0]);
+
+        log.info("programmed I/O APIC NMI source GSI {} (apic {})", .{
+            gsi,
+            ioapic.io_apic_id,
+        });
+        return;
+    }
+
+    log.err("NMI source GSI {} not found on any I/O APIC", .{gsi});
 }
 
 //

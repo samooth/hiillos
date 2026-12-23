@@ -46,14 +46,16 @@ All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
   kernel tests and SMP boots only. LINT1 is now programmed as NMI, which is
   what QEMU's MADT declares (`LAPIC NMI: acpi processor 255 lint 1`).
 - **Remaining FIXME review (`src/kernel`, `src/abi`):**
-  - `caps/frame.zig:648` (`self.lock` held in `transientQueueSleep`) is
-    intentionally unchanged: the frame lock must be held from setting
-    `is_transient` until the faulting thread is enqueued, otherwise the
-    shootdown finisher can clear the flag and miss the wakeup. Releasing it
-    earlier needs a reworked sleep/wake protocol (the waker can also run the
-    sleeper before it has switched away), which is a scheduler redesign.
-  - I/O APIC NMI source entries are logged but not programmed; `lapic_nmis`
-    entries are logged and the ACPI default (LINT1 = NMI) is applied.
+  - `caps/frame.zig` (`self.lock` held in the transient path): the sleeping
+    threads now release the frame lock while switching out and re-acquire it
+    before enqueueing; a re-check after re-acquiring makes a remap that
+    finished meanwhile retry the fault instead of sleeping. The trap is still
+    saved before the thread can be woken, so the wakeup race stays closed.
+    The initiator of a remap still holds the lock across its switch, because
+    the shootdown cannot complete before it sends the IPIs.
+  - I/O APIC NMI source entries are now programmed as NMI redirection entries
+    (edge, polarity from the MADT flags); `lapic_nmis` entries are logged and
+    the ACPI default (LINT1 = NMI) is applied.
   - x2APIC is already preferred whenever the CPU supports it.
 
 
