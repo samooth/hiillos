@@ -214,8 +214,24 @@ pub fn init(madt: *const acpi.Madt) !void {
                     .flags = entry.flags,
                 };
             },
-            .ioapic_nmi_source => {}, // this might be important
-            .lapic_nmis => {}, // this could be important
+            .ioapic_nmi_source => |entry| {
+                if (arch.cpuId() != 0) continue;
+
+                log.info("I/O APIC NMI source: GSI {} nmi_source {} flags=0x{x}", .{
+                    entry.global_system_interrupt,
+                    entry.nmi_source,
+                    entry.flags,
+                });
+            },
+            .lapic_nmis => |entry| {
+                if (arch.cpuId() != 0) continue;
+
+                log.info("LAPIC NMI: acpi processor {} lint {} flags=0x{x}", .{
+                    entry.acpi_processor_id,
+                    entry.lint,
+                    entry.flags,
+                });
+            },
             .lapic_addr_override => |entry| {
                 lapic_addr = entry.lapic_addr;
             },
@@ -284,7 +300,8 @@ fn enableAny(
     regs.lvt_timer.write(APIC_DISABLE);
     regs.lvt_performance_monitoring_counters.write(APIC_NMI);
     regs.lvt_lint0.write(APIC_DISABLE);
-    regs.lvt_lint1.write(APIC_DISABLE);
+    // ACPI: without an NMI source entry the NMI is wired to LINT1
+    regs.lvt_lint1.write(2 | APIC_NMI);
     regs.task_priority.write(0);
 
     // enable
