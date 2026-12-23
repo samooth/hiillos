@@ -11,8 +11,8 @@
 All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
 
 - P0-P2 patches: `f632256` ... `a718c36`.
-- P4: `zig build test` is green (18 ABI tests) and runs in CI; `minimum_zig_version` is 0.16.0 and CI pins 0.16.0.
-- Toolchain: `zig build`, `zig build test` and QEMU boot (1 and 8 CPUs) verified with Zig 0.16.0 and 0.17.0.
+- P4: `zig build test` is green (20 ABI tests) and runs in CI; `minimum_zig_version` is 0.16.0 and CI pins 0.16.0 (matrix with 0.17.0).
+- Toolchain: `zig build`, `zig build test`, `zig build test-kernel` (15 kernel tests) and QEMU boot (1 and 8 CPUs) verified with Zig 0.16.0 and 0.17.0.
 - SMP stress (`-Dstress`, `-Dstress_futex`, `-Dstress_tlb`, 8 CPUs) shows no faults; the two remaining race leads (transient TLB-shootdown wake and page-table limbo) have not been reproduced.
 
 ## Findings from stress testing (2026-12-14)
@@ -33,20 +33,28 @@ All P0-P4 items below are addressed on `master` (`8dbb9d7` and later):
   planned.
 - **TLB shootdown stress (`-Dstress_tlb`).** 8 worker threads fault on the same
   fresh frame concurrently (transient remap path) while the main stress thread
-  unmaps from another CPU. 45 s and 120 s runs on 8 CPUs: no faults.
+  unmaps from another CPU. 45 s, 120 s and 180 s runs on 8 CPUs: no faults.
+  With targeted shootdown IPIs a temporary generation counter showed 700+
+  map/fault/unmap generations in 20 s, so the shootdown reference counts
+  complete and no ACK is lost.
+- **Long scheduler stress (`-Dstress`).** 180 s on 8 CPUs with the Notify,
+  yield and priority-reinsertion stress: no faults and no panics.
 - **`zig build run` disk-image failures.** Not reproduced: builds ran dozens of
   times without failure. Keep the retry advice.
-- **FIXME/TODO triage (`src/kernel`, `src/abi`):** 91 markers. The ones worth
-  attention first:
-  - `caps/thread.zig:400,413` - `readRegs`/`writeRegs` take the object lock
-    instead of `exec_lock`; changing it needs a caller lock audit.
-  - `caps/frame.zig:193` - `initializeRange` skips readonly zero pages, so a
-    kernel write into a lazily-mapped range could touch the shared zero page.
-  - `apic.zig:182` - I/O APIC interrupt source overrides are detected but not
-    applied (ISA IRQ -> GSI remapping).
-  - `arch/x86_64.zig:1878` - NMI/MCE interrupt race.
-  - `caps/vmem.zig:435` - TLB shootdown IPIs target every CPU instead of the
-    CPUs that actually used the address space.
+- **NMI/MCE validation.** QEMU would not deliver injected NMIs in this
+  environment (KVM and TCG), so the NMI/MCE handlers are verified by builds,
+  kernel tests and SMP boots only. LINT1 is now programmed as NMI, which is
+  what QEMU's MADT declares (`LAPIC NMI: acpi processor 255 lint 1`).
+- **Remaining FIXME review (`src/kernel`, `src/abi`):**
+  - `caps/frame.zig:648` (`self.lock` held in `transientQueueSleep`) is
+    intentionally unchanged: the frame lock must be held from setting
+    `is_transient` until the faulting thread is enqueued, otherwise the
+    shootdown finisher can clear the flag and miss the wakeup. Releasing it
+    earlier needs a reworked sleep/wake protocol (the waker can also run the
+    sleeper before it has switched away), which is a scheduler redesign.
+  - I/O APIC NMI source entries are logged but not programmed; `lapic_nmis`
+    entries are logged and the ACPI default (LINT1 = NMI) is applied.
+  - x2APIC is already preferred whenever the CPU supports it.
 
 
 
