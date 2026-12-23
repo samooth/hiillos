@@ -760,3 +760,36 @@ pub const Vmem = struct {
         return idx;
     }
 };
+
+test "mapFixed validates ranges and overlaps" {
+    const vmem = try Vmem.init();
+    defer vmem.deinit();
+
+    const frame = try caps.Frame.init(0x1000, .{});
+    errdefer frame.deinit();
+
+    const first: addr.Virt = .{ .raw = 0x1000_0000 };
+    _ = try vmem.mapFixed(frame, 0, first, 1, .{ .write = true });
+
+    // an overlapping mapping is rejected and does not take the reference
+    frame.base.clone();
+    if (vmem.mapFixed(frame, 0, first, 1, .{ .write = true })) |_| {
+        try std.testing.expect(false);
+    } else |err| {
+        try std.testing.expect(err == Error.InvalidAddress);
+        frame.deinit();
+    }
+
+    // address zero is invalid
+    frame.base.clone();
+    if (vmem.mapFixed(frame, 0, .{ .raw = 0 }, 1, .{ .write = true })) |_| {
+        try std.testing.expect(false);
+    } else |err| {
+        try std.testing.expect(err == Error.InvalidAddress);
+        frame.deinit();
+    }
+
+    // a non-overlapping mapping is accepted
+    frame.base.clone();
+    _ = try vmem.mapFixed(frame, 0, .{ .raw = 0x2000_0000 }, 1, .{ .write = true });
+}
