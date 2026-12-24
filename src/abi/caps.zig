@@ -21,6 +21,7 @@ pub const COMMON_VFS = Sender{ .cap = 4 };
 pub const COMMON_ARG_MAP = Frame{ .cap = 5 };
 pub const COMMON_ENV_MAP = Frame{ .cap = 6 };
 pub const COMMON_TTY = Sender{ .cap = 7 };
+pub const COMMON_NET = Sender{ .cap = 8 };
 
 //
 

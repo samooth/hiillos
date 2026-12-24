@@ -1,9 +1,10 @@
 # Networking subsystem plan
 
-Status: M0 and M1 done. `src/abi/net.zig` has the packet types and socket
-protocol skeleton, and `src/userspace/net_e1000/` is a working e1000e driver
-server (PCI enumeration, BAR mapping, IRQ, DMA rings, RX/TX). Next: M2, the
-protocol stack (Ethernet + ARP + IPv4 + ICMP + `ping`).
+Status: M0, M1 and M2 done. `src/abi/net.zig` has the packet types and the
+socket/protocol skeletons, `src/userspace/net_e1000/` is the e1000e driver
+server, `src/userspace/netd/` is the protocol stack (Ethernet + ARP + IPv4 +
+ICMP, static 10.0.2.15) and `coreutils ping` drives it over IPC. Next: M3,
+UDP + DHCP + DNS.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol

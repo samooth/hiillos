@@ -1,7 +1,12 @@
 //! Intel e1000e (82574L) NIC driver server.
 //!
-//! Enumerates the PCI device itself, maps its MMIO BAR, allocates an IRQ,
-//! sets up the RX/TX descriptor rings and logs received/sent frames.
+//! The driver owns the hardware (PCI BAR, IRQ, DMA rings) and exposes the NIC
+//! to the protocol stack as a pair of shared packet rings. `netd` creates the
+//! rings, asks the driver to bind them (`Setup`) and gets the MAC address back.
+//!
+//! Flow:
+//! - RX: IRQ -> completed descriptors -> push `FrameData` into the RX ring
+//! - TX: a thread pops frames from the TX ring and hands them to the NIC
 
 const std = @import("std");
 const abi = @import("abi");
@@ -25,8 +30,9 @@ pub export var manifest = abi.loader.Manifest.new(.{
     .name = "net_e1000",
 });
 
-pub export var export_ipc = abi.loader.Resource.new(.{
-    .name = "hiillos.net.e1000.ipc",
+/// netd asks for the ring setup / binds the packet rings here
+pub export var export_ep = abi.loader.Resource.new(.{
+    .name = "hiillos.net.e1000.ep",
     .ty = .receiver,
 });
 
@@ -75,7 +81,6 @@ const e1000 = struct {
 
     pub const ctrl_rst: u32 = 1 << 26;
     pub const ctrl_slu: u32 = 1 << 6;
-    pub const ctrl_phy_rst: u32 = 1 << 31;
     pub const status_lu: u32 = 1 << 1;
 
     pub const icr_txdw: u32 = 1 << 0;
@@ -132,6 +137,11 @@ var bufs_phys: usize = 0;
 var rx_head: usize = 0;
 var tx_head: usize = 0;
 var tx_tail: usize = 0;
+var tx_lock: abi.thread.Mutex = .{};
+
+/// rings shared with `netd`
+var pkt_rx_ring: abi.ring.Ring(abi.net.FrameData) = undefined;
+var pkt_tx_ring: abi.ring.Ring(abi.net.FrameData) = undefined;
 
 fn regRead(comptime T: type, offset: usize) T {
     const ptr: *volatile T = @ptrFromInt(mmio_base + offset);
@@ -184,7 +194,15 @@ pub fn main() !void {
 
     const dev = findDevice(ecam, mcfg_info.start_pci_bus, mcfg_info.end_pci_bus) orelse {
         log.warn("no e1000e found (start with -Dnet=true)", .{});
-        return;
+        // still answer the Setup request so the stack can report "no NIC"
+        // instead of blocking forever
+        const ep = caps.Receiver{ .cap = export_ep.handle };
+        const msg = try ep.recv();
+        _ = msg;
+        var reply: abi.lpc.Reply(abi.net.DeviceProtocol.Setup.Response) = .{};
+        reply.send(.{ .err = .not_found });
+        try ep.reply(try reply.resp.?.asSysMessage());
+        abi.process.exit(0);
     };
     log.info("found e1000e at {}.{}.{}", .{ dev.bus, dev.device, dev.function });
 
@@ -339,24 +357,33 @@ pub fn main() !void {
     regWrite(u32, e1000.itr, 0);
     regWrite(u32, e1000.ims, e1000.icr_txdw | e1000.icr_lsc | e1000.icr_rxt0);
 
-    // send a broadcast ARP request for the QEMU gateway
+    // wait for netd to bind the packet rings
+    const ep = caps.Receiver{ .cap = export_ep.handle };
     {
-        var frame: [64]u8 = undefined;
-        abi.net.eth.write(&frame, .{
-            .dst = abi.net.Mac.broadcast,
-            .src = mac,
-            .ethertype = .arp,
-        });
-        abi.net.arp.write(frame[abi.net.eth.header_len..], .{
-            .opcode = .request,
-            .sender_mac = mac,
-            .sender_ip = .{ .bytes = .{ 10, 0, 2, 15 } },
-            .target_mac = abi.net.Mac.zero,
-            .target_ip = .{ .bytes = .{ 10, 0, 2, 2 } },
-        });
-        txSend(frame[0 .. abi.net.eth.header_len + abi.net.arp.packet_len]);
-        log.info("sent ARP request", .{});
+        const msg = try ep.recv();
+        const request = try abi.lpc.deserialize(abi.net.DeviceProtocol.Request, msg);
+        switch (request) {
+            inline else => |setup| {
+                pkt_rx_ring = try abi.ring.Ring(abi.net.FrameData).fromShared(
+                    setup.rx,
+                    null,
+                );
+                pkt_tx_ring = try abi.ring.Ring(abi.net.FrameData).fromShared(
+                    setup.tx,
+                    null,
+                );
+            },
+        }
+
+        var reply: abi.lpc.Reply(abi.net.DeviceProtocol.Setup.Response) = .{};
+        reply.send(.{ .ok = .{ .mac = mac } });
+        try ep.reply(try reply.resp.?.asSysMessage());
     }
+
+    // TX frames come from the shared ring; a dedicated thread drains it and
+    // submits them to the NIC
+    const tx_thread = try caps.Thread.create(caps.Process.self);
+    try abi.thread.spawnOptions(txThreadMain, .{}, .{ .thread = tx_thread });
 
     while (true) {
         _ = notify.wait();
@@ -374,8 +401,21 @@ pub fn main() !void {
     }
 }
 
+fn txThreadMain() !void {
+    while (true) {
+        const frame = pkt_tx_ring.popWait() catch |err| {
+            log.err("tx ring pop failed: {}", .{err});
+            continue;
+        };
+        txSend(frame.data[0..frame.len]);
+    }
+}
+
 fn txSend(frame_bytes: []const u8) void {
     std.debug.assert(frame_bytes.len <= buffer_size);
+
+    tx_lock.lock();
+    defer tx_lock.unlock();
 
     const index = tx_tail;
     const vaddr = txBufferVaddr(index);
@@ -394,9 +434,11 @@ fn txSend(frame_bytes: []const u8) void {
 }
 
 fn processTx() void {
+    tx_lock.lock();
+    defer tx_lock.unlock();
+
     // only descriptors posted since the last completion are complete
     while (tx_head != tx_tail and tx_descs[tx_head].status & TxDesc.status_dd != 0) {
-        log.info("TX complete {}", .{tx_head});
         tx_descs[tx_head].status = 0;
         tx_head = (tx_head + 1) % ring_count;
     }
@@ -407,26 +449,14 @@ fn processRx() void {
         const len = rx_descs[rx_head].length;
         const data: []const u8 = @as([*]const u8, @ptrFromInt(rxBufferVaddr(rx_head)))[0..len];
 
-        if (abi.net.eth.parse(data)) |eth_header| {
-            log.info("RX frame len={} {f} -> {f} type={}", .{
-                len, eth_header.src, eth_header.dst, eth_header.ethertype,
-            });
-
-            switch (eth_header.ethertype) {
-                .arp => if (abi.net.arp.parse(data[abi.net.eth.header_len..])) |arp_packet| {
-                    log.info(" - ARP op={} sender={f} target={f}", .{
-                        arp_packet.opcode,
-                        arp_packet.sender_ip,
-                        arp_packet.target_ip,
-                    });
-                } else |err| {
-                    log.warn(" - invalid ARP: {}", .{err});
-                },
-                else => {},
-            }
-        } else |err| {
-            log.warn("RX invalid ethernet frame: {}", .{err});
-        }
+        var frame: abi.net.FrameData = .{
+            .len = @intCast(@min(len, abi.net.max_frame)),
+            .data = @splat(0),
+        };
+        @memcpy(frame.data[0..frame.len], data[0..frame.len]);
+        pkt_rx_ring.pushWait(frame) catch |err| {
+            log.err("rx ring push failed: {}", .{err});
+        };
 
         rx_descs[rx_head].status = 0;
         regWrite(u32, e1000.rdt, @intCast(rx_head));

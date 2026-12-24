@@ -665,3 +665,60 @@ test "tcp sequence comparison wraps around" {
     try std.testing.expect(tcp.seqBefore(0xFFFF_FFFF, 0));
     try std.testing.expect(!tcp.seqBefore(0, 0xFFFF_FFFF));
 }
+
+/// maximum ethernet frame carried by the driver/stack rings
+pub const max_frame = 1536;
+
+/// item carried by the packet rings shared between a NIC driver and `netd`
+pub const FrameData = extern struct {
+    len: u16 = 0,
+    data: [max_frame]u8 = undefined,
+};
+
+/// API between applications and `netd`
+pub const NetdProtocol = struct {
+    /// send ICMP echo requests and wait for the replies
+    pub const Ping = struct {
+        dst: Ipv4,
+        count: u16,
+
+        pub const Response = abi.Result(PingResult, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
+    pub const PingResult = struct {
+        sent: u16,
+        received: u16,
+    };
+
+    pub const Request = lpc.Request(&.{
+        Ping,
+    });
+};
+
+/// device protocol between a NIC driver server and the protocol stack (`netd`)
+///
+/// `netd` owns the two packet rings (one per direction, in shared memory) and
+/// asks the driver to bind them to the NIC. The driver still owns the hardware
+/// descriptor rings and the DMA buffers, and moves frames between those and
+/// the shared rings.
+pub const DeviceProtocol = struct {
+    /// netd -> driver: bind the NIC to the shared packet rings
+    pub const Setup = struct {
+        /// driver -> netd frames
+        rx: abi.ring.SharedRing,
+        /// netd -> driver frames
+        tx: abi.ring.SharedRing,
+
+        pub const Response = abi.Result(SetupResponse, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
+    pub const SetupResponse = struct {
+        mac: Mac,
+    };
+
+    pub const Request = lpc.Request(&.{
+        Setup,
+    });
+};

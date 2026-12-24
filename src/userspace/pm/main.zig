@@ -55,6 +55,11 @@ pub export var import_tty = abi.loader.Resource.new(.{
     .ty = .sender,
 });
 
+pub export var import_netd = abi.loader.Resource.new(.{
+    .name = "hiillos.netd.ipc",
+    .ty = .sender,
+});
+
 var system: System = .{};
 
 //
@@ -197,6 +202,8 @@ pub const System = struct {
         std.debug.assert(id == caps.COMMON_ENV_MAP.cap);
         id = try proc.giveHandle(try (caps.Sender{ .cap = import_tty.handle }).clone());
         std.debug.assert(id == caps.COMMON_TTY.cap);
+        id = try proc.giveHandle(try (caps.Sender{ .cap = import_netd.handle }).clone());
+        std.debug.assert(id == caps.COMMON_NET.cap);
 
         const _thread = try thread.clone();
         errdefer _thread.close();
