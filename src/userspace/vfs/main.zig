@@ -41,6 +41,11 @@ pub export var import_hpet = abi.loader.Resource.new(.{
     .ty = .sender,
 });
 
+pub export var import_netd = abi.loader.Resource.new(.{
+    .name = "hiillos.netd.ipc",
+    .ty = .sender,
+});
+
 //
 
 var global_root: *DirNode = undefined;
@@ -329,6 +334,17 @@ fn connectInner(
     defer uri.deinit();
 
     const path = try partsFromUri(uri.p);
+
+    if (std.mem.eql(u8, path.scheme, "tcp")) {
+        const hp = abi.net.parseHostPort(path.path) catch return Error.InvalidArgument;
+        const req = abi.net.NetdProtocol.Connect.fromHostPort(hp.host, hp.port) catch
+            return Error.InvalidArgument;
+        const resp = abi.lpc.call(abi.net.NetdProtocol.Connect, req, .{
+            .cap = import_netd.handle,
+        }) catch return Error.NotFound;
+        const sender = try resp.asErrorUnion();
+        return .{ .cap = sender.cap };
+    }
 
     // TODO: restrict access using the ctx.uid
 

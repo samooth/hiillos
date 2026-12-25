@@ -814,85 +814,108 @@ pub const tcp = struct {
         writeU16(out, 16, @truncate(~sum));
     }
 
+    /// verify the tcp checksum using the ip pseudo header
+    pub fn verifyChecksum(bytes: []const u8, src: Ipv4, dst: Ipv4) bool {
+        if (bytes.len < min_header_len) return false;
+
+        var sum = ip.pseudoHeaderSum(src, dst, .tcp, @intCast(bytes.len));
+        var i: usize = 0;
+        while (i + 1 < bytes.len) : (i += 2) {
+            sum += readU16(bytes, i);
+        }
+        if (i < bytes.len) sum += @as(u32, bytes[i]) << 8;
+
+        while (sum > 0xFFFF) sum = (sum & 0xFFFF) + (sum >> 16);
+        return sum == 0xFFFF;
+    }
+
     /// sequence numbers wrap around: `a` is before `b` in the window sense
     pub fn seqBefore(a: u32, b: u32) bool {
         return @as(i32, @bitCast(a -% b)) < 0;
     }
+
+    pub fn seqAfter(a: u32, b: u32) bool {
+        return seqBefore(b, a);
+    }
 };
+
+/// parse `host:port` (IPv4 literal or hostname) used by `tcp://` URIs
+pub fn parseHostPort(input: []const u8) !struct {
+    host: []const u8,
+    port: u16,
+} {
+    if (input.len == 0) return error.InvalidAddress;
+    const colon = std.mem.lastIndexOfScalar(u8, input, ':') orelse
+        return error.InvalidAddress;
+    const host = input[0..colon];
+    const port_text = input[colon + 1 ..];
+    if (host.len == 0 or host.len > dns.max_name_len or port_text.len == 0)
+        return error.InvalidAddress;
+    for (host) |c| {
+        if (c <= 0x20 or c >= 0x7F or c == ':') return error.InvalidAddress;
+    }
+    const port = std.fmt.parseInt(u16, port_text, 10) catch
+        return error.InvalidAddress;
+    if (port == 0) return error.InvalidAddress;
+    return .{ .host = host, .port = port };
+}
 
 //
 
-/// socket API between applications and `netd`
+/// socket API between applications and `netd`.
+///
+/// An open socket is a `caps.Sender` to a per-socket IPC endpoint owned by
+/// `netd`; this protocol is spoken on that sender. Data is copied in chunks
+/// carried inline by the IPC message (at most `max_chunk` bytes per call).
 pub const SocketProtocol = struct {
-    pub const SocketType = enum(u8) {
-        stream,
-        dgram,
-    };
-
-    pub const SocketRequest = struct {
-        ty: SocketType,
-
-        pub const Response = abi.Result(caps.Handle, sys.ErrorEnum);
-        pub const Union = Request;
-    };
-
-    pub const ConnectRequest = struct {
-        socket: caps.Handle,
-        addr: Address,
-
-        pub const Response = abi.Result(void, sys.ErrorEnum);
-        pub const Union = Request;
-    };
-
-    pub const BindRequest = struct {
-        socket: caps.Handle,
-        addr: Address,
-
-        pub const Response = abi.Result(void, sys.ErrorEnum);
-        pub const Union = Request;
-    };
-
-    pub const ListenRequest = struct {
-        socket: caps.Handle,
-        backlog: u16,
-
-        pub const Response = abi.Result(void, sys.ErrorEnum);
-        pub const Union = Request;
-    };
-
-    pub const AcceptRequest = struct {
-        socket: caps.Handle,
-
-        pub const Response = abi.Result(caps.Handle, sys.ErrorEnum);
-        pub const Union = Request;
-    };
+    pub const max_chunk = 128;
 
     pub const SendRequest = struct {
-        socket: caps.Handle,
-        data: abi.ring.SharedRing,
+        len: u16 = 0,
+        data: [max_chunk]u8 = @splat(0),
 
-        pub const Response = abi.Result(usize, sys.ErrorEnum);
+        pub const Response = abi.Result(u16, sys.ErrorEnum);
         pub const Union = Request;
+
+        pub fn fromSlice(bytes: []const u8) !SendRequest {
+            if (bytes.len > max_chunk) return error.InvalidArgument;
+            var req: SendRequest = .{};
+            @memcpy(req.data[0..bytes.len], bytes);
+            req.len = @intCast(bytes.len);
+            return req;
+        }
+
+        pub fn slice(self: *const SendRequest) []const u8 {
+            const len = @min(@as(usize, self.len), max_chunk);
+            return self.data[0..len];
+        }
+    };
+
+    pub const RecvResponse = struct {
+        len: u16 = 0,
+        eof: bool = false,
+        data: [max_chunk]u8 = @splat(0),
+
+        pub fn slice(self: *const RecvResponse) []const u8 {
+            const len = @min(@as(usize, self.len), max_chunk);
+            return self.data[0..len];
+        }
     };
 
     pub const RecvRequest = struct {
-        socket: caps.Handle,
-        data: abi.ring.SharedRing,
+        max_len: u16 = max_chunk,
 
-        pub const Response = abi.Result(usize, sys.ErrorEnum);
+        pub const Response = abi.Result(RecvResponse, sys.ErrorEnum);
         pub const Union = Request;
     };
 
     pub const CloseRequest = struct {
-        socket: caps.Handle,
-
         pub const Response = abi.Result(void, sys.ErrorEnum);
         pub const Union = Request;
     };
 
     pub const Request = lpc.Request(&.{
-        SocketRequest, ConnectRequest, BindRequest, ListenRequest,
-        AcceptRequest, SendRequest,    RecvRequest, CloseRequest,
+        SendRequest, RecvRequest, CloseRequest,
     });
 };
 
@@ -1117,11 +1140,68 @@ test "dns query encoding and response parsing" {
     try std.testing.expect(nx_resp.answer == null);
 }
 
+test "tcp header round-trip and checksum" {
+    const src = try Ipv4.parse("10.0.2.15");
+    const dst = try Ipv4.parse("10.0.2.2");
+
+    var buf: [128]u8 = undefined;
+    const payload = "GET / HTTP/1.1\r\n\r\n";
+    const len = tcp.write(&buf, .{
+        .src_port = 49153,
+        .dst_port = 80,
+        .seq = 0x1234_5678,
+        .ack = 0x9ABC_DEF0,
+        .flags = .{ .ack = true, .psh = true },
+        .window = 8192,
+    }, payload);
+    try std.testing.expectEqual(tcp.min_header_len + payload.len, len);
+    tcp.finishChecksum(&buf, len, src, dst);
+    try std.testing.expect(tcp.verifyChecksum(buf[0..len], src, dst));
+
+    const parsed = try tcp.parse(buf[0..len]);
+    try std.testing.expectEqual(@as(u16, 49153), parsed.header.src_port);
+    try std.testing.expectEqual(@as(u16, 80), parsed.header.dst_port);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), parsed.header.seq);
+    try std.testing.expectEqual(@as(u32, 0x9ABC_DEF0), parsed.header.ack);
+    try std.testing.expect(parsed.header.flags.ack and parsed.header.flags.psh);
+    try std.testing.expectEqual(@as(u16, 8192), parsed.header.window);
+    try std.testing.expectEqualStrings(payload, parsed.payload);
+
+    buf[0] ^= 0x01;
+    try std.testing.expect(!tcp.verifyChecksum(buf[0..len], src, dst));
+}
+
 test "tcp sequence comparison wraps around" {
     try std.testing.expect(tcp.seqBefore(1, 2));
     try std.testing.expect(!tcp.seqBefore(2, 1));
     try std.testing.expect(tcp.seqBefore(0xFFFF_FFFF, 0));
     try std.testing.expect(!tcp.seqBefore(0, 0xFFFF_FFFF));
+    try std.testing.expect(tcp.seqAfter(2, 1));
+    try std.testing.expect(tcp.seqAfter(0, 0xFFFF_FFFF));
+}
+
+test "host:port parsing for tcp URIs" {
+    const parsed = try parseHostPort("10.0.2.2:8080");
+    try std.testing.expectEqualStrings("10.0.2.2", parsed.host);
+    try std.testing.expectEqual(@as(u16, 8080), parsed.port);
+
+    const named = try parseHostPort("example.com:80");
+    try std.testing.expectEqualStrings("example.com", named.host);
+    try std.testing.expectEqual(@as(u16, 80), named.port);
+
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com"));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort(":80"));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:0"));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:http"));
+}
+
+test "socket send request helpers" {
+    const req = try SocketProtocol.SendRequest.fromSlice("hello");
+    try std.testing.expectEqualStrings("hello", req.slice());
+    try std.testing.expectError(
+        error.InvalidArgument,
+        SocketProtocol.SendRequest.fromSlice(&@as([SocketProtocol.max_chunk + 1]u8, @splat(0))),
+    );
 }
 
 /// maximum ethernet frame carried by the driver/stack rings
@@ -1135,6 +1215,32 @@ pub const FrameData = extern struct {
 
 /// API between applications and `netd`
 pub const NetdProtocol = struct {
+    /// open a TCP connection to `host:port` (DNS resolved if needed) and
+    /// return the connected socket capability (a per-socket IPC sender)
+    pub const Connect = struct {
+        host: [dns.max_name_len]u8 = @splat(0),
+        host_len: u16 = 0,
+        port: u16 = 0,
+
+        pub const Response = abi.Result(caps.Sender, sys.ErrorEnum);
+        pub const Union = Request;
+
+        pub fn fromHostPort(host: []const u8, port: u16) !Connect {
+            if (host.len == 0 or host.len > dns.max_name_len or port == 0)
+                return error.InvalidArgument;
+            var req: Connect = .{};
+            @memcpy(req.host[0..host.len], host);
+            req.host_len = @intCast(host.len);
+            req.port = port;
+            return req;
+        }
+
+        pub fn hostSlice(self: *const Connect) []const u8 {
+            const len = @min(@as(usize, self.host_len), self.host.len);
+            return self.host[0..len];
+        }
+    };
+
     /// send ICMP echo requests and wait for the replies
     pub const Ping = struct {
         dst: Ipv4,
@@ -1189,6 +1295,7 @@ pub const NetdProtocol = struct {
     };
 
     pub const Request = lpc.Request(&.{
+        Connect,
         Ping,
         Resolve,
         Info,

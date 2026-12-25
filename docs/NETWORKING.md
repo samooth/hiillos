@@ -1,13 +1,17 @@
 # Networking subsystem plan
 
-Status: M0-M3 done. `src/abi/net.zig` has the packet types, wire formats and
-parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS) with host unit tests,
+Status: M0-M4 done. `src/abi/net.zig` has the packet types, wire formats and
+parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) with host unit tests,
 `src/userspace/net_e1000/` is the e1000e driver server and
 `src/userspace/netd/` is the protocol stack. It acquires an IPv4 lease via
 DHCP (falling back to static 10.0.2.15/24 if no server answers), resolves
-names through DNS with a TTL cache, and serves `ping`, `resolve` and
-`netinfo` over IPC (`coreutils` provides the CLI commands). Next: M4,
-TCP + socket ABI + `tcp://`.
+names through DNS with a TTL cache, and serves `ping`, `resolve`,
+`netinfo` and TCP `connect` over IPC. TCP sockets are per-connection IPC
+endpoints (a `caps.Sender` returned by `netd`) speaking `SocketProtocol`
+(send/recv/close) with inline data chunks. VFS handles `tcp://host:port`
+by resolving the target through `netd` and returning the connected socket.
+`coreutils http` performs an HTTP/1.0 GET over `tcp://` (verified in QEMU
+against a host HTTP server on 10.0.2.2). Next: M5, HTTP client + TLS.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol
@@ -153,7 +157,7 @@ already use for `fs://`.
 | M1 | e1000e driver server | RX/TX frames logged in QEMU |
 | M2 | Ethernet + ARP + IPv4 + ICMP, `ping` tool | `ping 10.0.2.2` replies in QEMU |
 | M3 | UDP + DHCP + DNS | address leased, `example.com` resolved |
-| M4 | TCP + socket ABI + `tcp://` scheme | HTTP GET over TCP |
+| M4 | TCP + socket ABI + `tcp://` scheme | done: HTTP GET over TCP in QEMU (`http 10.0.2.2 18080 /`) |
 | M5 | HTTP client + TLS (`https://`) | fetch a page over TLS |
 | M6 | hardening: zero-copy, limits, fuzzing, CI | no leaks, fuzz clean |
 

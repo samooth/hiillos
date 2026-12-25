@@ -427,6 +427,10 @@ pub const Error = error{
     ChannelClosed,
     ProcessDead,
     Cancelled,
+    TimedOut,
+    ConnectionRefused,
+    ConnectionReset,
+    NotConnected,
 
     UnknownError,
 };
@@ -468,6 +472,10 @@ pub const ErrorEnum = enum(u8) {
     channel_closed,
     process_dead,
     cancelled,
+    timed_out,
+    connection_refused,
+    connection_reset,
+    not_connected,
     _,
 };
 
