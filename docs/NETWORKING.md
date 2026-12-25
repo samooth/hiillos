@@ -158,7 +158,7 @@ already use for `fs://`.
 | M2 | Ethernet + ARP + IPv4 + ICMP, `ping` tool | `ping 10.0.2.2` replies in QEMU |
 | M3 | UDP + DHCP + DNS | address leased, `example.com` resolved |
 | M4 | TCP + socket ABI + `tcp://` scheme | done: HTTP GET over TCP in QEMU (`http 10.0.2.2 18080 /`) |
-| M5 | HTTP client + TLS (`https://`) | fetch a page over TLS |
+| M5 | HTTP client + TLS (`https://`) | done: HTTPS GET in QEMU (`http https://10.0.2.2:18443/`) |
 | M6 | hardening: zero-copy, limits, fuzzing, CI | no leaks, fuzz clean |
 
 ## Open questions

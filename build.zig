@@ -460,6 +460,12 @@ fn createInitfsTarZstProcess(
         name,
     });
 
+    // coreutils includes TLS crypto; Debug is too slow for key generation on QEMU.
+    const proc_optimize = if (std.mem.eql(u8, name, "coreutils") and opts.optimize == std.builtin.OptimizeMode.Debug)
+        std.builtin.OptimizeMode.ReleaseSafe
+    else
+        opts.optimize;
+
     const proc = b.addExecutable(.{
         .name = name,
         .root_module = b.createModule(.{
@@ -470,7 +476,7 @@ fn createInitfsTarZstProcess(
                 .{ .name = "rbtree", .module = rbtree },
             },
             .target = opts.user_target,
-            .optimize = opts.optimize,
+            .optimize = proc_optimize,
             .pic = true,
             .strip = false,
         }),

@@ -845,7 +845,7 @@ const TcpSocket = struct {
     }
 };
 
-var tcp_sockets: [max_tcp_sockets]TcpSocket = [_]TcpSocket{.{}} ** max_tcp_sockets;
+var tcp_sockets: [max_tcp_sockets]TcpSocket = @splat(.{});
 var tcp_lock: abi.thread.Mutex = .{};
 var next_ephemeral_port: u16 = 49152;
 
