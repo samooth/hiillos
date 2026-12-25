@@ -95,6 +95,10 @@ pub const Ipv4 = extern struct {
         return std.mem.eql(u8, &self.bytes, &any.bytes);
     }
 
+    pub fn isBroadcast(self: Ipv4) bool {
+        return std.mem.eql(u8, &self.bytes, &broadcast.bytes);
+    }
+
     pub fn format(self: Ipv4, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.print("{}.{}.{}.{}", .{
             self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3],
@@ -384,6 +388,347 @@ pub const udp = struct {
         const result: u16 = @truncate(~sum);
         writeU16(out, 6, if (result == 0) 0xFFFF else result);
     }
+
+    /// verify the udp checksum using the ip pseudo header; a zero checksum
+    /// means "no checksum" and is accepted (IPv4 only)
+    pub fn verifyChecksum(bytes: []const u8, src: Ipv4, dst: Ipv4) bool {
+        if (bytes.len < header_len) return false;
+        const len = readU16(bytes, 4);
+        if (len < header_len or bytes.len < len) return false;
+        if (readU16(bytes, 6) == 0) return true;
+
+        var sum = ip.pseudoHeaderSum(src, dst, .udp, len);
+        var i: usize = 0;
+        while (i + 1 < len) : (i += 2) {
+            sum += readU16(bytes, i);
+        }
+        if (i < len) sum += @as(u32, bytes[i]) << 8;
+
+        while (sum > 0xFFFF) sum = (sum & 0xFFFF) + (sum >> 16);
+        return sum == 0xFFFF;
+    }
+};
+
+//
+
+pub const dhcp = struct {
+    pub const client_port = 68;
+    pub const server_port = 67;
+
+    pub const fixed_header_len = 236;
+    pub const cookie_offset = 236;
+    pub const options_offset = 240;
+    /// DHCP messages are padded to at least 300 bytes (RFC 2131)
+    pub const min_message_len = 300;
+
+    const magic_cookie_u32: u32 = 0x6382_5363; // 99.130.83.99
+
+    pub const Opcode = enum(u8) {
+        request = 1,
+        reply = 2,
+        _,
+    };
+
+    pub const MessageType = enum(u8) {
+        discover = 1,
+        offer = 2,
+        request = 3,
+        decline = 4,
+        ack = 5,
+        nak = 6,
+        release = 7,
+        inform = 8,
+        _,
+    };
+
+    pub const OptionCode = enum(u8) {
+        pad = 0,
+        subnet_mask = 1,
+        router = 3,
+        dns = 6,
+        hostname = 12,
+        requested_ip = 50,
+        lease_time = 51,
+        message_type = 53,
+        server_id = 54,
+        parameter_list = 55,
+        end = 255,
+        _,
+    };
+
+    pub const Message = struct {
+        op: Opcode,
+        xid: u32,
+        flags: u16,
+        ciaddr: Ipv4,
+        yiaddr: Ipv4,
+        siaddr: Ipv4,
+        giaddr: Ipv4,
+        chaddr: Mac,
+        message_type: ?MessageType = null,
+        subnet_mask: ?Ipv4 = null,
+        router: ?Ipv4 = null,
+        dns: ?Ipv4 = null,
+        requested_ip: ?Ipv4 = null,
+        lease_time: ?u32 = null,
+        server_id: ?Ipv4 = null,
+    };
+
+    pub const Request = struct {
+        message_type: MessageType,
+        xid: u32,
+        client_mac: Mac,
+        flags: u16 = 0x8000, // broadcast
+        ciaddr: Ipv4 = Ipv4.any,
+        requested_ip: ?Ipv4 = null,
+        server_id: ?Ipv4 = null,
+    };
+
+    fn writeOption(out: []u8, offset: usize, code: OptionCode, data: []const u8) usize {
+        out[offset] = @intFromEnum(code);
+        out[offset + 1] = @intCast(data.len);
+        @memcpy(out[offset + 2 ..][0..data.len], data);
+        return offset + 2 + data.len;
+    }
+
+    /// pad to a fixed 300-byte BOOTP/DHCP frame and return its length
+    pub fn write(out: []u8, req: Request) !usize {
+        if (out.len < min_message_len) return error.Truncated;
+        @memset(out[0..min_message_len], 0);
+
+        out[0] = @intFromEnum(Opcode.request);
+        out[1] = 1; // ethernet
+        out[2] = 6; // hlen
+        out[3] = 0; // hops
+        writeU32(out, 4, req.xid);
+        // secs = 0
+        writeU16(out, 10, req.flags);
+        out[12..16].* = req.ciaddr.bytes;
+        // yiaddr, siaddr, giaddr stay zero
+        out[28..34].* = req.client_mac.bytes;
+        // sname (64) and file (128) stay zero
+        writeU32(out, cookie_offset, magic_cookie_u32);
+
+        var i: usize = options_offset;
+        i = writeOption(out, i, .message_type, &.{
+            @intFromEnum(req.message_type),
+        });
+        if (req.requested_ip) |ipaddr| {
+            i = writeOption(out, i, .requested_ip, &ipaddr.bytes);
+        }
+        if (req.server_id) |ipaddr| {
+            i = writeOption(out, i, .server_id, &ipaddr.bytes);
+        }
+        i = writeOption(out, i, .parameter_list, &.{
+            @intFromEnum(OptionCode.subnet_mask),
+            @intFromEnum(OptionCode.router),
+            @intFromEnum(OptionCode.dns),
+            @intFromEnum(OptionCode.lease_time),
+            @intFromEnum(OptionCode.server_id),
+        });
+        out[i] = @intFromEnum(OptionCode.end);
+        return min_message_len;
+    }
+
+    pub fn parse(bytes: []const u8) !Message {
+        if (bytes.len < options_offset) return error.Truncated;
+        if (readU32(bytes, cookie_offset) != magic_cookie_u32) return error.InvalidMagic;
+
+        var msg: Message = .{
+            .op = @enumFromInt(bytes[0]),
+            .xid = readU32(bytes, 4),
+            .flags = readU16(bytes, 10),
+            .ciaddr = .{ .bytes = bytes[12..16].* },
+            .yiaddr = .{ .bytes = bytes[16..20].* },
+            .siaddr = .{ .bytes = bytes[20..24].* },
+            .giaddr = .{ .bytes = bytes[24..28].* },
+            .chaddr = .{ .bytes = bytes[28..34].* },
+        };
+
+        var i: usize = options_offset;
+        while (i < bytes.len) {
+            const code: OptionCode = @enumFromInt(bytes[i]);
+            i += 1;
+            switch (code) {
+                .pad => continue,
+                .end => break,
+                else => {},
+            }
+            if (i >= bytes.len) return error.Truncated;
+            const len = bytes[i];
+            i += 1;
+            if (i + len > bytes.len) return error.Truncated;
+            const data = bytes[i .. i + len];
+            i += len;
+
+            switch (code) {
+                .subnet_mask => if (len == 4) {
+                    msg.subnet_mask = .{ .bytes = data[0..4].* };
+                },
+                .router => if (len >= 4) {
+                    msg.router = .{ .bytes = data[0..4].* };
+                },
+                .dns => if (len >= 4) {
+                    msg.dns = .{ .bytes = data[0..4].* };
+                },
+                .requested_ip => if (len == 4) {
+                    msg.requested_ip = .{ .bytes = data[0..4].* };
+                },
+                .lease_time => if (len == 4) {
+                    msg.lease_time = readU32(data, 0);
+                },
+                .message_type => if (len == 1) {
+                    msg.message_type = @enumFromInt(data[0]);
+                },
+                .server_id => if (len == 4) {
+                    msg.server_id = .{ .bytes = data[0..4].* };
+                },
+                else => {},
+            }
+        }
+        return msg;
+    }
+};
+
+//
+
+pub const dns = struct {
+    pub const header_len = 12;
+    pub const max_name_len = 128;
+    pub const max_message_len = 512;
+
+    pub const RecordType = enum(u16) {
+        a = 1,
+        cname = 5,
+        aaaa = 28,
+        _,
+    };
+
+    pub const RecordClass = enum(u16) {
+        in = 1,
+        _,
+    };
+
+    pub const RCode = enum(u4) {
+        no_error = 0,
+        form_error = 1,
+        server_failure = 2,
+        name_error = 3,
+        not_implemented = 4,
+        refused = 5,
+        _,
+    };
+
+    pub const Answer = struct {
+        addr: Ipv4,
+        ttl: u32,
+    };
+
+    pub const Response = struct {
+        id: u16,
+        rcode: RCode,
+        answer: ?Answer = null,
+    };
+
+    /// encode an A/IN query with a single question and recursion desired
+    pub fn writeQuery(out: []u8, id: u16, name: []const u8) !usize {
+        if (out.len < header_len) return error.Truncated;
+        if (name.len == 0) return error.InvalidName;
+
+        var trimmed = name;
+        if (trimmed.len > 1 and trimmed[trimmed.len - 1] == '.') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+        if (trimmed.len > 253) return error.InvalidName;
+
+        @memset(out[0..header_len], 0);
+        writeU16(out, 0, id);
+        writeU16(out, 2, 0x0100); // recursion desired
+        writeU16(out, 4, 1); // qdcount
+
+        var i: usize = header_len;
+        var labels = std.mem.splitScalar(u8, trimmed, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63) return error.InvalidName;
+            if (i + 1 + label.len > out.len) return error.Truncated;
+            out[i] = @intCast(label.len);
+            i += 1;
+            @memcpy(out[i..][0..label.len], label);
+            i += label.len;
+        }
+        if (i + 5 > out.len) return error.Truncated;
+        out[i] = 0; // root label
+        i += 1;
+        writeU16(out, i, @intFromEnum(RecordType.a));
+        i += 2;
+        writeU16(out, i, @intFromEnum(RecordClass.in));
+        i += 2;
+        return i;
+    }
+
+    fn skipName(bytes: []const u8, start: usize) !usize {
+        var i = start;
+        var count: usize = 0;
+        while (true) {
+            if (i >= bytes.len) return error.Truncated;
+            const len = bytes[i];
+            if (len == 0) return i + 1;
+            if (len & 0xC0 == 0xC0) {
+                if (i + 1 >= bytes.len) return error.Truncated;
+                const ptr = (@as(usize, len & 0x3F) << 8) | bytes[i + 1];
+                if (ptr >= bytes.len) return error.InvalidName;
+                return i + 2;
+            }
+            if (len & 0xC0 != 0) return error.InvalidName;
+            i += 1;
+            if (i + len > bytes.len) return error.Truncated;
+            i += len;
+            count += 1;
+            if (count > 127) return error.InvalidName;
+        }
+    }
+
+    /// parse a DNS response and return the first A/IN answer, if any
+    pub fn parseResponse(bytes: []const u8) !Response {
+        if (bytes.len < header_len) return error.Truncated;
+
+        const id = readU16(bytes, 0);
+        const flags = readU16(bytes, 2);
+        if (flags & 0x8000 == 0) return error.NotResponse;
+        const rcode: RCode = @enumFromInt(@as(u4, @truncate(flags)));
+        const qdcount = readU16(bytes, 4);
+        const ancount = readU16(bytes, 6);
+
+        var i: usize = header_len;
+        var q: usize = 0;
+        while (q < qdcount) : (q += 1) {
+            i = try skipName(bytes, i);
+            if (i + 4 > bytes.len) return error.Truncated;
+            i += 4; // qtype + qclass
+        }
+
+        var answer: ?Answer = null;
+        var a: usize = 0;
+        while (a < ancount) : (a += 1) {
+            i = try skipName(bytes, i);
+            if (i + 10 > bytes.len) return error.Truncated;
+            const record_type: RecordType = @enumFromInt(readU16(bytes, i));
+            const record_class: RecordClass = @enumFromInt(readU16(bytes, i + 2));
+            const ttl = readU32(bytes, i + 4);
+            const rdlength = readU16(bytes, i + 8);
+            i += 10;
+            if (i + rdlength > bytes.len) return error.Truncated;
+            if (answer == null and record_type == .a and record_class == .in and rdlength == 4) {
+                answer = .{
+                    .addr = .{ .bytes = bytes[i..][0..4].* },
+                    .ttl = ttl,
+                };
+            }
+            i += rdlength;
+        }
+
+        return .{ .id = id, .rcode = rcode, .answer = answer };
+    }
 };
 
 //
@@ -657,6 +1002,119 @@ test "udp checksum validates" {
     if (i < len) sum += @as(u32, buf[i]) << 8;
     while (sum > 0xFFFF) sum = (sum & 0xFFFF) + (sum >> 16);
     try std.testing.expectEqual(@as(u32, 0xFFFF), sum);
+
+    try std.testing.expect(udp.verifyChecksum(buf[0..len], src, dst));
+    buf[udp.header_len] ^= 0x01;
+    try std.testing.expect(!udp.verifyChecksum(buf[0..len], src, dst));
+}
+
+test "dhcp discover/request round-trip" {
+    const mac = try Mac.parse("52:54:00:12:34:56");
+    const requested = try Ipv4.parse("10.0.2.15");
+    const server = try Ipv4.parse("10.0.2.2");
+
+    var buf: [dhcp.min_message_len]u8 = undefined;
+    const len = try dhcp.write(&buf, .{
+        .message_type = .request,
+        .xid = 0x1122_3344,
+        .client_mac = mac,
+        .requested_ip = requested,
+        .server_id = server,
+    });
+    try std.testing.expectEqual(@as(usize, dhcp.min_message_len), len);
+
+    const msg = try dhcp.parse(buf[0..len]);
+    try std.testing.expect(msg.op == .request);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), msg.xid);
+    try std.testing.expectEqual(@as(u16, 0x8000), msg.flags);
+    try std.testing.expectEqualSlices(u8, &mac.bytes, &msg.chaddr.bytes);
+    try std.testing.expect(msg.message_type.? == .request);
+    try std.testing.expectEqualSlices(u8, &requested.bytes, &msg.requested_ip.?.bytes);
+    try std.testing.expectEqualSlices(u8, &server.bytes, &msg.server_id.?.bytes);
+
+    var bad = buf;
+    bad[dhcp.cookie_offset] = 0;
+    try std.testing.expectError(error.InvalidMagic, dhcp.parse(&bad));
+    try std.testing.expectError(error.Truncated, dhcp.parse(buf[0 .. dhcp.options_offset - 1]));
+}
+
+test "dhcp reply options parse" {
+    var buf: [dhcp.min_message_len]u8 = @splat(0);
+    buf[0] = 2; // reply
+    buf[1] = 1;
+    buf[2] = 6;
+    writeU32(&buf, 4, 0xCAFE_BABE);
+    writeU32(&buf, dhcp.cookie_offset, 0x6382_5363);
+    // yiaddr 10.0.2.15
+    buf[16..20].* = .{ 10, 0, 2, 15 };
+
+    var i: usize = dhcp.options_offset;
+    const options = [_]struct { code: u8, data: []const u8 }{
+        .{ .code = 53, .data = &.{2} }, // offer
+        .{ .code = 1, .data = &.{ 255, 255, 255, 0 } },
+        .{ .code = 3, .data = &.{ 10, 0, 2, 2 } },
+        .{ .code = 6, .data = &.{ 10, 0, 2, 3 } },
+        .{ .code = 51, .data = &.{ 0, 0, 0x15, 0x18 } }, // 5400
+        .{ .code = 54, .data = &.{ 10, 0, 2, 2 } },
+    };
+    for (options) |opt| {
+        buf[i] = opt.code;
+        buf[i + 1] = @intCast(opt.data.len);
+        @memcpy(buf[i + 2 ..][0..opt.data.len], opt.data);
+        i += 2 + opt.data.len;
+    }
+    buf[i] = 255;
+
+    const msg = try dhcp.parse(&buf);
+    try std.testing.expect(msg.op == .reply);
+    try std.testing.expectEqual(@as(u32, 0xCAFE_BABE), msg.xid);
+    try std.testing.expect(msg.message_type.? == .offer);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 2, 15 }, &msg.yiaddr.bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, &msg.subnet_mask.?.bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 2, 2 }, &msg.router.?.bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 2, 3 }, &msg.dns.?.bytes);
+    try std.testing.expectEqual(@as(u32, 5400), msg.lease_time.?);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 0, 2, 2 }, &msg.server_id.?.bytes);
+}
+
+test "dns query encoding and response parsing" {
+    var query: [dns.max_message_len]u8 = undefined;
+    const len = try dns.writeQuery(&query, 0x1234, "example.com");
+    try std.testing.expectEqualStrings(
+        &.{
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            7,    'e',  'x',  'a',  'm',  'p',  'l',  'e',  3,    'c',  'o',  'm',
+            0,    0x00, 0x01, 0x00, 0x01,
+        },
+        query[0..len],
+    );
+    try std.testing.expectError(error.InvalidName, dns.writeQuery(&query, 1, "a..b"));
+    _ = try dns.writeQuery(&query, 1, "example.com.");
+
+    const response_bytes = [_]u8{
+        0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        7,    'e',  'x',  'a',  'm',  'p',  'l',  'e',  3,    'c',  'o',  'm',
+        0,    0x00, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x01, 0x2C, 0x00, 0x04, 93,   184,  216,  34,
+    };
+    const resp = try dns.parseResponse(&response_bytes);
+    try std.testing.expectEqual(@as(u16, 0x1234), resp.id);
+    try std.testing.expect(resp.rcode == .no_error);
+    try std.testing.expectEqualSlices(u8, &.{ 93, 184, 216, 34 }, &resp.answer.?.addr.bytes);
+    try std.testing.expectEqual(@as(u32, 300), resp.answer.?.ttl);
+
+    // truncated answer is rejected
+    try std.testing.expectError(
+        error.Truncated,
+        dns.parseResponse(response_bytes[0 .. response_bytes.len - 1]),
+    );
+    // a response with NXDOMAIN has no A answer
+    var nx = response_bytes;
+    nx[3] = 0x83; // rcode 3
+    nx[7] = 0; // ancount 0
+    const nx_resp = try dns.parseResponse(nx[0 .. 12 + 18]);
+    try std.testing.expect(nx_resp.rcode == .name_error);
+    try std.testing.expect(nx_resp.answer == null);
 }
 
 test "tcp sequence comparison wraps around" {
@@ -691,8 +1149,49 @@ pub const NetdProtocol = struct {
         received: u16,
     };
 
+    /// resolve a host name to an IPv4 address via the configured DNS server
+    pub const Resolve = struct {
+        name: [dns.max_name_len]u8 = @splat(0),
+        name_len: u16 = 0,
+
+        pub const Response = abi.Result(Ipv4, sys.ErrorEnum);
+        pub const Union = Request;
+
+        pub fn fromName(name: []const u8) !Resolve {
+            if (name.len == 0 or name.len > dns.max_name_len) return error.InvalidName;
+            var req: Resolve = .{};
+            @memcpy(req.name[0..name.len], name);
+            req.name_len = @intCast(name.len);
+            return req;
+        }
+
+        pub fn nameSlice(self: *const Resolve) []const u8 {
+            const len = @min(@as(usize, self.name_len), self.name.len);
+            return self.name[0..len];
+        }
+    };
+
+    pub const InfoResponse = struct {
+        mac: Mac,
+        ip: Ipv4,
+        subnet_mask: Ipv4,
+        gateway: Ipv4,
+        dns: Ipv4,
+        lease_secs: u32,
+        leased: bool,
+        ready: bool,
+    };
+
+    /// current network configuration (lease or static fallback)
+    pub const Info = struct {
+        pub const Response = abi.Result(InfoResponse, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
     pub const Request = lpc.Request(&.{
         Ping,
+        Resolve,
+        Info,
     });
 };
 

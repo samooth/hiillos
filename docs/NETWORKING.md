@@ -1,10 +1,13 @@
 # Networking subsystem plan
 
-Status: M0, M1 and M2 done. `src/abi/net.zig` has the packet types and the
-socket/protocol skeletons, `src/userspace/net_e1000/` is the e1000e driver
-server, `src/userspace/netd/` is the protocol stack (Ethernet + ARP + IPv4 +
-ICMP, static 10.0.2.15) and `coreutils ping` drives it over IPC. Next: M3,
-UDP + DHCP + DNS.
+Status: M0-M3 done. `src/abi/net.zig` has the packet types, wire formats and
+parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS) with host unit tests,
+`src/userspace/net_e1000/` is the e1000e driver server and
+`src/userspace/netd/` is the protocol stack. It acquires an IPv4 lease via
+DHCP (falling back to static 10.0.2.15/24 if no server answers), resolves
+names through DNS with a TTL cache, and serves `ping`, `resolve` and
+`netinfo` over IPC (`coreutils` provides the CLI commands). Next: M4,
+TCP + socket ABI + `tcp://`.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol
@@ -50,7 +53,11 @@ servers are ordinary capability-holding processes.
 
 ### 2. Stack daemon (`src/userspace/netd/`)
 
-Modules, all inside one process at first:
+Modules, all inside one process at first. In the current M3 implementation
+the packet encoders/parsers live in `src/abi/net.zig` (so they are directly
+host-testable) and the stack state, UDP port demux, DHCP client and DNS
+client/cache live in `src/userspace/netd/main.zig`; these can be split into
+the files below as the stack grows:
 
 | File | Contents |
 |------|----------|

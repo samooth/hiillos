@@ -230,6 +230,7 @@ pub fn deserialize(comptime T: type, sys_msg: sys.Message) sys.Error!T {
 //
 
 pub fn serializeInner(msg: anytype) Message(messageInfo(@TypeOf(msg))) {
+    @setEvalBranchQuota(100_000);
     const msg_info = comptime messageInfo(@TypeOf(msg));
 
     // special case types
@@ -445,6 +446,7 @@ test {
 }
 
 pub fn deserializeInner(comptime T: type, msg: Message(messageInfo(T))) Error!T {
+    @setEvalBranchQuota(100_000);
     switch (T) {
         caps.Handle,
         caps.Thread,
@@ -838,7 +840,7 @@ pub const MessageInfo = struct {
 
     pub fn mul(self: Self, by: comptime_int) Self {
         return .{ .in_line = .{
-            .cap_count = self.in_line.cap_count * by,
+            .cap_count = @intCast(@as(u32, self.in_line.cap_count) * by),
             .data_size = self.in_line.data_size * by,
         } };
     }
@@ -860,6 +862,7 @@ pub const InlineMessageInfo = struct {
 };
 
 pub fn messageInfo(comptime T: type) MessageInfo {
+    @setEvalBranchQuota(100_000);
     // special case types
     switch (T) {
         caps.Handle,
