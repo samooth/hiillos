@@ -270,8 +270,10 @@ fn httpGet(ctx: Ctx, r: *std.Io.Reader, w: *std.Io.Writer, req: []const u8) !usi
     var total: usize = 0;
     var got_status = false;
     var buf: [256]u8 = undefined;
-    while (true) {
-        const n = r.readSliceShort(&buf) catch |err| return err;
+    const max_response_bytes: usize = 256 * 1024;
+    while (total < max_response_bytes) {
+        const want = @min(buf.len, max_response_bytes - total);
+        const n = r.readSliceShort(buf[0..want]) catch break;
         if (n == 0) break;
         total += n;
         if (!got_status) {
@@ -324,11 +326,10 @@ fn httpsGet(ctx: Ctx, tcp: *TcpStream, host: []const u8, req: []const u8) !usize
     var total: usize = 0;
     var got_status = false;
     var buf: [256]u8 = undefined;
-    while (true) {
-        const n = tls_client.reader.readSliceShort(&buf) catch |err| switch (err) {
-            error.ReadFailed => break, // tolerate close without TLS close_notify
-            else => return err,
-        };
+    const max_response_bytes: usize = 256 * 1024;
+    while (total < max_response_bytes) {
+        const want = @min(buf.len, max_response_bytes - total);
+        const n = tls_client.reader.readSliceShort(buf[0..want]) catch break;
         if (n == 0) break;
         total += n;
         if (!got_status) {

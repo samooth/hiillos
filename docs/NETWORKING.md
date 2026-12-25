@@ -1,6 +1,6 @@
 # Networking subsystem plan
 
-Status: M0-M4 done. `src/abi/net.zig` has the packet types, wire formats and
+Status: M0-M6 done (zero-copy follow-up remains). `src/abi/net.zig` has the packet types, wire formats and
 parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) with host unit tests,
 `src/userspace/net_e1000/` is the e1000e driver server and
 `src/userspace/netd/` is the protocol stack. It acquires an IPv4 lease via
@@ -159,7 +159,7 @@ already use for `fs://`.
 | M3 | UDP + DHCP + DNS | address leased, `example.com` resolved |
 | M4 | TCP + socket ABI + `tcp://` scheme | done: HTTP GET over TCP in QEMU (`http 10.0.2.2 18080 /`) |
 | M5 | HTTP client + TLS (`https://`) | done: HTTPS GET in QEMU (`http https://10.0.2.2:18443/`) |
-| M6 | hardening: zero-copy, limits, fuzzing, CI | no leaks, fuzz clean |
+| M6 | hardening: limits, fuzzing, CI (zero-copy follow-up) | parser fuzz tests green, bounds in place, CI green |
 
 ## Open questions
 

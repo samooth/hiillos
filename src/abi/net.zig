@@ -1328,3 +1328,50 @@ pub const DeviceProtocol = struct {
         Setup,
     });
 };
+
+test "net parsers reject random input without panicking" {
+    var prng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const random = prng.random();
+    var buf: [256]u8 = undefined;
+
+    for (0..4000) |_| {
+        const len = random.uintLessThan(usize, buf.len + 1);
+        random.bytes(buf[0..len]);
+        const slice = buf[0..len];
+
+        _ = Mac.parse(slice) catch {};
+        _ = Ipv4.parse(slice) catch {};
+        _ = eth.parse(slice) catch {};
+        _ = arp.parse(slice) catch {};
+        _ = ip.parse(slice) catch {};
+        _ = icmp.parseEcho(slice) catch {};
+        _ = udp.parse(slice) catch {};
+        _ = tcp.parse(slice) catch {};
+        _ = dns.parseResponse(slice) catch {};
+        _ = dhcp.parse(slice) catch {};
+        _ = checksum(slice);
+
+        // exercise query builder with random but bounded input
+        const max_name = @min(slice.len, dns.max_name_len);
+        if (max_name > 0) {
+            const name_len = random.uintLessThan(usize, max_name);
+            var qbuf: [dns.max_message_len]u8 = undefined;
+            _ = dns.writeQuery(&qbuf, 0x1234, slice[0..name_len]) catch {};
+        }
+    }
+}
+
+test "net parsers reject truncated headers" {
+    var frame: [96]u8 = @splat(0);
+    // valid-looking ethertype/lengths but truncated
+    for (0..frame.len) |n| {
+        _ = eth.parse(frame[0..n]) catch {};
+        _ = arp.parse(frame[0..n]) catch {};
+        _ = ip.parse(frame[0..n]) catch {};
+        _ = icmp.parseEcho(frame[0..n]) catch {};
+        _ = udp.parse(frame[0..n]) catch {};
+        _ = tcp.parse(frame[0..n]) catch {};
+        _ = dhcp.parse(frame[0..n]) catch {};
+        _ = dns.parseResponse(frame[0..n]) catch {};
+    }
+}
