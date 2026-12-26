@@ -284,3 +284,43 @@ test "last_ack: ack of fin closes" {
     const a = onEstablishedSegment(.last_ack, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
     try std.testing.expectEqual(State.closed, a.next);
 }
+
+test "last_ack: rst resets" {
+    const a = onEstablishedSegment(.last_ack, .{ .rst = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expect(a.reset);
+    try std.testing.expectEqual(State.closed, a.next);
+}
+
+test "close_wait: rst resets" {
+    const a = onEstablishedSegment(.close_wait, .{ .rst = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expect(a.reset);
+    try std.testing.expectEqual(State.closed, a.next);
+}
+
+test "close_wait: in-order data still acked" {
+    const a = onEstablishedSegment(.close_wait, .{ .ack = true, .psh = true }, 10, 5, 1, 5, 10, 4, 100);
+    try std.testing.expect(a.accept_data);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.close_wait, a.next);
+}
+
+test "established: window full data triggers ack without accept" {
+    const a = onEstablishedSegment(.established, .{ .ack = true, .psh = true }, 10, 5, 1, 5, 10, 4, 0);
+    try std.testing.expect(!a.accept_data);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.established, a.next);
+}
+
+test "established: fin with data" {
+    const a = onEstablishedSegment(.established, .{ .ack = true, .psh = true, .fin = true }, 10, 5, 1, 5, 10, 3, 100);
+    try std.testing.expect(a.accept_data);
+    try std.testing.expect(a.fin);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.close_wait, a.next);
+}
+
+test "fin_wait_1: fin without ack moves to last_ack (simplified)" {
+    const a = onEstablishedSegment(.fin_wait_1, .{ .ack = true, .fin = true }, 10, 5, 5, 6, 10, 0, 100);
+    // ack is 5, snd_nxt is 6 => not acking our FIN
+    try std.testing.expectEqual(State.last_ack, a.next);
+}
