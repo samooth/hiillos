@@ -168,18 +168,17 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn tcpEchoClient(io: std.Io) void {
-    std.Io.sleep(io, .fromNanoseconds(200 * std.time.ns_per_ms), .awake) catch {};
     var child = std.process.spawn(io, .{
         .argv = &.{
             "python3", "-c",
             "import socket,time\n" ++
                 "s=None\n" ++
-                "for _ in range(40):\n" ++
+                "for _ in range(80):\n" ++
                 " try:\n" ++
                 "  s=socket.create_connection(('127.0.0.1',18081),1)\n" ++
                 "  break\n" ++
                 " except Exception:\n" ++
-                "  time.sleep(0.2)\n" ++
+                "  time.sleep(0.05)\n" ++
                 "if s is None:\n" ++
                 " raise SystemExit(2)\n" ++
                 "s.sendall(b'hiillos-echo\\n')\n" ++

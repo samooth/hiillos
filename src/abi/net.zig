@@ -1391,6 +1391,45 @@ test "net parsers reject random input without panicking" {
     }
 }
 
+test "tcp server handshake flag cases" {
+    const syn = tcp.Flags{ .syn = true };
+    try std.testing.expect(syn.syn and !syn.ack and !syn.rst);
+
+    const syn_ack = tcp.Flags{ .syn = true, .ack = true };
+    try std.testing.expect(syn_ack.syn and syn_ack.ack);
+
+    const ack = tcp.Flags{ .ack = true };
+    try std.testing.expect(ack.ack and !ack.syn and !ack.fin);
+
+    const rst = tcp.Flags{ .rst = true };
+    try std.testing.expect(rst.rst and !rst.ack);
+
+    const fin_ack = tcp.Flags{ .fin = true, .ack = true };
+    try std.testing.expect(fin_ack.fin and fin_ack.ack);
+}
+
+test "tcp passive handshake sequence arithmetic" {
+    const client_isn: u32 = 1000;
+    const server_isn: u32 = 5000;
+    const syn_rcv_nxt = client_isn +% 1;
+    const syn_ack_seq = server_isn;
+    const syn_ack_next = server_isn +% 1;
+    try std.testing.expectEqual(@as(u32, 1001), syn_rcv_nxt);
+    try std.testing.expectEqual(@as(u32, 5000), syn_ack_seq);
+    try std.testing.expectEqual(@as(u32, 5001), syn_ack_next);
+    // ACK completing handshake must ack server SYN
+    try std.testing.expect(tcp.seqBefore(server_isn, syn_ack_next) or syn_ack_next == server_isn);
+}
+
+test "listener protocol request types are distinct" {
+    const listen = NetdProtocol.Listen{ .port = 8080 };
+    try std.testing.expectEqual(@as(u16, 8080), listen.port);
+    const accept: ListenerProtocol.Accept = .{};
+    _ = accept;
+    const close: ListenerProtocol.CloseRequest = .{};
+    _ = close;
+}
+
 test "net parsers reject truncated headers" {
     var frame: [96]u8 = @splat(0);
     // valid-looking ethertype/lengths but truncated

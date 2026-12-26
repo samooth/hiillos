@@ -810,6 +810,7 @@ const TcpSocket = struct {
     recv_count: usize = 0,
     recv_eof: bool = false,
     recv_rst: bool = false,
+    state_since_ns: u128 = 0,
     lock: abi.thread.Mutex = .{},
 
     fn reset(self: *TcpSocket) void {
@@ -825,6 +826,7 @@ const TcpSocket = struct {
         self.recv_count = 0;
         self.recv_eof = false;
         self.recv_rst = false;
+        self.state_since_ns = 0;
     }
 
     fn recvPush(self: *TcpSocket, data: []const u8) void {
@@ -1008,7 +1010,21 @@ fn tcpListenerRelease(listener: *TcpListener) void {
     listener.lock.unlock();
 }
 
+fn tcpReapStaleSynReceived() void {
+    const now = nowNanos();
+    const timeout_ns: u128 = 10 * std.time.ns_per_s;
+    for (&tcp_sockets) |*s| {
+        s.lock.lock();
+        if (s.in_use and s.state == .syn_received and s.state_since_ns != 0 and now -% s.state_since_ns > timeout_ns) {
+            log.info("tcp reap stale syn_received {f}:{} -> local {}", .{ s.remote_ip, s.remote_port, s.local_port });
+            s.reset();
+        }
+        s.lock.unlock();
+    }
+}
+
 fn tcpAllocPassiveSocket(listener: *TcpListener, remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
+    tcpReapStaleSynReceived();
     tcp_lock.lock();
     defer tcp_lock.unlock();
     // do not create duplicate SYN_RCVD/established slot for same 4-tuple
@@ -1027,6 +1043,7 @@ fn tcpAllocPassiveSocket(listener: *TcpListener, remote_ip: abi.net.Ipv4, remote
             s.remote_port = remote_port;
             s.snd_nxt = @truncate(nowNanos());
             s.snd_una = s.snd_nxt;
+            s.state_since_ns = nowNanos();
             return s;
         }
     }
@@ -1081,6 +1098,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     passive.lock.lock();
                     passive.rcv_nxt = seg.header.seq +% 1;
                     passive.state = .syn_received;
+                    passive.state_since_ns = nowNanos();
                     const syn_ack_seq = passive.snd_nxt;
                     const ack_n = passive.rcv_nxt;
                     const local_port = passive.local_port;
@@ -1585,49 +1603,44 @@ fn listenerAccept(
 ) !void {
     const listener = daemon.ctx.listener;
 
-    var waited: u32 = 0;
-    while (waited < 1000) : (waited += 10) {
-        if (listener.pop()) |sock| {
-            const rx, const tx = caps.channel() catch |err| {
-                tcpCloseBlocking(sock);
-                tcpRelease(sock);
-                handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
-                return;
-            };
-
-            const thread = caps.Thread.create(caps.Process.self) catch |err| {
-                rx.close();
-                tx.close();
-                tcpCloseBlocking(sock);
-                tcpRelease(sock);
-                handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
-                return;
-            };
-
-            abi.thread.spawnOptions(socketThreadMain, .{ sock, rx }, .{ .thread = thread, .stack_size = 1024 * 1024 }) catch |err| {
-                rx.close();
-                tx.close();
-                tcpCloseBlocking(sock);
-                tcpRelease(sock);
-                handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
-                return;
-            };
-
-            log.info("tcp accepted {f}:{} -> local {}", .{ sock.remote_ip, sock.remote_port, sock.local_port });
-            handler.reply.send(.{ .ok = tx });
+    if (listener.pop()) |sock| {
+        const rx, const tx = caps.channel() catch |err| {
+            tcpCloseBlocking(sock);
+            tcpRelease(sock);
+            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
             return;
-        }
+        };
 
-        listener.lock.lock();
-        const closed = listener.closed or !listener.in_use;
-        listener.lock.unlock();
-        if (closed) {
-            handler.reply.send(.{ .err = .bad_handle });
+        const thread = caps.Thread.create(caps.Process.self) catch |err| {
+            rx.close();
+            tx.close();
+            tcpCloseBlocking(sock);
+            tcpRelease(sock);
+            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
             return;
-        }
-        sleepNanos(10 * std.time.ns_per_ms);
+        };
+
+        abi.thread.spawnOptions(socketThreadMain, .{ sock, rx }, .{ .thread = thread, .stack_size = 1024 * 1024 }) catch |err| {
+            rx.close();
+            tx.close();
+            tcpCloseBlocking(sock);
+            tcpRelease(sock);
+            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+            return;
+        };
+
+        log.info("tcp accepted {f}:{} -> local {}", .{ sock.remote_ip, sock.remote_port, sock.local_port });
+        handler.reply.send(.{ .ok = tx });
+        return;
     }
 
+    listener.lock.lock();
+    const closed = listener.closed or !listener.in_use;
+    listener.lock.unlock();
+    if (closed) {
+        handler.reply.send(.{ .err = .bad_handle });
+        return;
+    }
     handler.reply.send(.{ .err = .retry });
 }
 

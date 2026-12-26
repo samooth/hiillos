@@ -47,7 +47,8 @@ pub fn main(ctx: Ctx) !void {
 
         socket = accept_resp.asErrorUnion() catch |err| {
             if (err == error.Retry) {
-                elapsed += 1000;
+                abi.time.sleep(20 * std.time.ns_per_ms);
+                elapsed += 20;
                 continue;
             }
             try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
