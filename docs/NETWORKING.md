@@ -11,7 +11,9 @@ endpoints (a `caps.Sender` returned by `netd`) speaking `SocketProtocol`
 (send/recv/close) with inline data chunks. VFS handles `tcp://host:port`
 by resolving the target through `netd` and returning the connected socket.
 `coreutils http` performs an HTTP/1.0 GET over `tcp://` (verified in QEMU
-against a host HTTP server on 10.0.2.2). Next: M5, HTTP client + TLS.
+against a host HTTP server on 10.0.2.2). M6 adds parser fuzzing, bounds
+hardening and the QEMU `net-test` integration; full socket zero-copy remains
+the Phase 2 follow-up.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol
