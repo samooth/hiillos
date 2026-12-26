@@ -1140,7 +1140,8 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
     };
 
     sock.lock.lock();
-    defer sock.lock.unlock();
+    var sock_locked = true;
+    defer if (sock_locked) sock.lock.unlock();
 
     const flags = seg.header.flags;
 
@@ -1213,21 +1214,30 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         if (!listener.push(sock)) {
                             // backlog full: drop connection
                             const dst_mac = routeMac(sock.remote_ip);
-                            sock.state = .closed;
+                            const local_port = sock.local_port;
+                            const remote_port = sock.remote_port;
+                            const remote_ip_ = sock.remote_ip;
+                            const rst_seq = seg.header.ack;
+                            sock.reset();
+                            sock_locked = false;
+                            sock.lock.unlock();
+                            tcp_lock.lock();
+                            // slot already reset; ensure in_use stays false
                             sock.in_use = false;
+                            tcp_lock.unlock();
                             if (dst_mac) |m| {
                                 var buf: [abi.net.max_frame]u8 = undefined;
                                 const total = abi.net.tcp.min_header_len;
                                 _ = abi.net.tcp.write(buf[0..total], .{
-                                    .src_port = sock.local_port,
-                                    .dst_port = sock.remote_port,
-                                    .seq = seg.header.ack,
+                                    .src_port = local_port,
+                                    .dst_port = remote_port,
+                                    .seq = rst_seq,
                                     .ack = 0,
                                     .flags = .{ .rst = true },
                                     .window = 0,
                                 }, &.{});
-                                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                                sendIpv4(m, sock.remote_ip, .tcp, buf[0..total]);
+                                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip_);
+                                sendIpv4(m, remote_ip_, .tcp, buf[0..total]);
                             }
                             return;
                         }
