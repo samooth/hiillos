@@ -5,6 +5,7 @@ const std = @import("std");
 const timeout_ns = 120 * @as(i96, std.time.ns_per_s);
 
 var timed_out = std.atomic.Value(bool).init(false);
+var done = std.atomic.Value(bool).init(false);
 var saw_dhcp = std.atomic.Value(bool).init(false);
 var saw_ping = std.atomic.Value(bool).init(false);
 var saw_resolve = std.atomic.Value(bool).init(false);
@@ -31,7 +32,6 @@ pub fn main(init: std.process.Init) !void {
 
     const use_kvm = std.mem.eql(u8, accel, "kvm");
 
-    // setup temp dir + cert + servers
     var setup = try std.process.spawn(io, .{
         .argv = &.{
             "sh",                                                                                                                                                                                                                                                                                                                            "-c",
@@ -42,8 +42,8 @@ pub fn main(init: std.process.Init) !void {
         .stderr = .inherit,
     });
     switch (try setup.wait(io)) {
-        .exited => |code| if (code != 0) return error.@"openssl failed",
-        else => return error.@"openssl failed",
+        .exited => |code| if (code != 0) std.process.exit(1),
+        else => std.process.exit(1),
     }
 
     var http_server = try std.process.spawn(io, .{
@@ -65,8 +65,8 @@ pub fn main(init: std.process.Init) !void {
         .stderr = .inherit,
     });
     switch (try write_py.wait(io)) {
-        .exited => |code| if (code != 0) return error.@"setup failed",
-        else => return error.@"setup failed",
+        .exited => |code| if (code != 0) std.process.exit(1),
+        else => std.process.exit(1),
     }
 
     var https_server = try std.process.spawn(io, .{
@@ -142,25 +142,16 @@ pub fn main(init: std.process.Init) !void {
     const stdout_job = try std.Thread.spawn(.{}, stdoutJob, .{
         io,
         child.stdout.?,
+        pid,
     });
     stdout_job.detach();
 
-    while (!timed_out.load(.seq_cst)) {
-        if (saw_fault.load(.seq_cst)) break;
-        if (saw_dhcp.load(.seq_cst) and saw_ping.load(.seq_cst) and saw_resolve.load(.seq_cst) and
-            saw_http_ok.load(.seq_cst) and saw_tls_ok.load(.seq_cst) and saw_https_ok.load(.seq_cst) and
-            saw_window_manager.load(.seq_cst))
-        {
-            child.kill(io);
-            _ = child.wait(io) catch {};
-            std.debug.print("net tests passed\n", .{});
-            return;
-        }
-        std.Io.sleep(io, .fromNanoseconds(200 * std.time.ns_per_ms), .awake) catch {};
-    }
-
-    child.kill(io);
     _ = child.wait(io) catch {};
+
+    if (done.load(.seq_cst)) {
+        std.debug.print("net tests passed\n", .{});
+        return;
+    }
 
     std.debug.print("markers: dhcp={} ping={} resolve={} http={} tls={} https={} wm={}\n", .{
         saw_dhcp.load(.seq_cst),
@@ -171,17 +162,17 @@ pub fn main(init: std.process.Init) !void {
         saw_https_ok.load(.seq_cst),
         saw_window_manager.load(.seq_cst),
     });
-    if (saw_fault.load(.seq_cst)) std.process.exit(1);
-    std.process.exit(1);
+    if (saw_fault.load(.seq_cst) or timed_out.load(.seq_cst) or !done.load(.seq_cst)) std.process.exit(1);
 }
 
 fn watchdog(io: std.Io, pid: std.process.Child.Id) void {
     std.Io.sleep(io, .fromNanoseconds(timeout_ns), .awake) catch {};
+    if (done.load(.seq_cst)) return;
     timed_out.store(true, .seq_cst);
     std.posix.kill(pid, std.posix.SIG.KILL) catch {};
 }
 
-fn stdoutJob(io: std.Io, stdout: std.Io.File) void {
+fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id) void {
     var buf: [0x1000]u8 = undefined;
     var stdout_reader = stdout.reader(io, &buf);
     const reader = &stdout_reader.interface;
@@ -202,6 +193,16 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File) void {
             std.mem.indexOf(u8, line, "panic") != null)
         {
             saw_fault.store(true, .seq_cst);
+        }
+
+        if (!done.load(.seq_cst) and
+            saw_dhcp.load(.seq_cst) and saw_ping.load(.seq_cst) and saw_resolve.load(.seq_cst) and
+            saw_http_ok.load(.seq_cst) and saw_tls_ok.load(.seq_cst) and saw_https_ok.load(.seq_cst) and
+            saw_window_manager.load(.seq_cst))
+        {
+            done.store(true, .seq_cst);
+            std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+            return;
         }
     }
 }

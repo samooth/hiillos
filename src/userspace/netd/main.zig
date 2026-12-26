@@ -1285,9 +1285,9 @@ fn socketRecv(
     daemon: *abi.lpc.Daemon(SocketServer),
     handler: abi.lpc.Handler(abi.net.SocketProtocol.RecvRequest),
 ) !void {
-    var tmp: [abi.net.SocketProtocol.max_chunk]u8 = undefined;
-    const max_len = @min(@as(usize, handler.req.max_len), tmp.len);
-    const resp = tcpRecvBlocking(daemon.ctx.sock, tmp[0..max_len]) catch |err| {
+    var resp: abi.net.SocketProtocol.RecvResponse = .{};
+    const max_len = @min(@as(usize, handler.req.max_len), resp.data.len);
+    resp = tcpRecvBlocking(daemon.ctx.sock, resp.data[0..max_len]) catch |err| {
         handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
         return;
     };
