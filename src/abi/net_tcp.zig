@@ -17,7 +17,6 @@ pub const Action = struct {
     send_syn_ack: bool = false,
     send_ack: bool = false,
     send_rst: bool = false,
-    send_fin_ack: bool = false,
     reset: bool = false,
     accept: bool = false,
     accept_data: bool = false,
@@ -26,8 +25,16 @@ pub const Action = struct {
     next: State,
 };
 
+pub fn isValidSyn(flags: net.tcp.Flags) bool {
+    return flags.syn and !flags.ack and !flags.rst and !flags.fin;
+}
+
+pub fn ackAcceptable(snd_una: u32, snd_nxt: u32, ack: u32) bool {
+    return (net.tcp.seqBefore(snd_una, ack) or ack == snd_una) and
+        !net.tcp.seqBefore(snd_nxt, ack);
+}
+
 /// Pure decision for a passive socket in SYN_RECEIVED state.
-/// `ack` is the incoming segment ACK; `snd_nxt` is the server's snd_nxt (ISN+1).
 pub fn onPassiveSegment(
     flags: net.tcp.Flags,
     seq: u32,
@@ -38,30 +45,25 @@ pub fn onPassiveSegment(
 ) Action {
     if (flags.rst) return .{ .reset = true, .next = .closed };
 
-    // retransmitted SYN
     if (flags.syn and !flags.ack) {
         return .{ .send_syn_ack = true, .next = .syn_received };
     }
 
     if (!flags.ack) return .{ .next = .syn_received };
-
-    // ACK must acknowledge our SYN
     if (ack != snd_nxt) return .{ .next = .syn_received };
 
-    // valid handshake completion
     if (flags.fin) {
-        // FIN piggybacked on handshake ACK: accept then move to close_wait
         if (seq +% @as(u32, @intCast(payload_len)) == rcv_nxt) {
             return .{
                 .accept = true,
                 .send_ack = true,
-                .data_fin = payload_len > 0,
+                .data_fin = true,
                 .accept_data = payload_len > 0,
                 .data_len = @intCast(@min(payload_len, std.math.maxInt(u16))),
                 .next = .close_wait,
             };
         }
-        return .{ .accept = true, .next = .established, .accept_data = false };
+        return .{ .accept = true, .next = .established };
     }
 
     if (payload_len > 0) {
@@ -74,22 +76,82 @@ pub fn onPassiveSegment(
                 .next = .established,
             };
         }
-        // out of order data piggybacked on handshake ACK: accept but don't consume
         return .{ .accept = true, .next = .established };
     }
 
     return .{ .accept = true, .next = .established };
 }
 
-/// Whether an ACK is acceptable for synchronized states (RFC 9293 simplified).
-pub fn ackAcceptable(snd_una: u32, snd_nxt: u32, ack: u32) bool {
-    return (net.tcp.seqBefore(snd_una, ack) or ack == snd_una) and
-        !net.tcp.seqBefore(snd_nxt, ack);
-}
+pub const EstabAction = struct {
+    send_ack: bool = false,
+    send_rst: bool = false,
+    reset: bool = false,
+    accept_data: bool = false,
+    data_len: u16 = 0,
+    ack_data: bool = false,
+    fin: bool = false,
+    next: State,
+};
 
-/// Passive open input sanity for a new SYN.
-pub fn isValidSyn(flags: net.tcp.Flags) bool {
-    return flags.syn and !flags.ack and !flags.rst and !flags.fin;
+/// Simplified decision for synchronized states.
+pub fn onEstablishedSegment(
+    state: State,
+    flags: net.tcp.Flags,
+    seq: u32,
+    ack: u32,
+    snd_una: u32,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    payload_len: usize,
+    recv_space: usize,
+) EstabAction {
+    if (flags.rst) return .{ .reset = true, .next = .closed };
+
+    // only exact in-order segment accepted (simplified)
+    if (seq != rcv_nxt) return .{ .send_ack = true, .next = state };
+
+    var next = state;
+    var fin = false;
+    var accept_data = false;
+    var data_len: u16 = 0;
+    var need_ack = false;
+
+    if (flags.ack and ackAcceptable(snd_una, snd_nxt, ack)) {
+        if (state == .fin_wait_1 and ack == snd_nxt) next = .fin_wait_2;
+        if (state == .last_ack and ack == snd_nxt) return .{ .next = .closed };
+    }
+
+    if (payload_len > 0) {
+        const take = @min(recv_space, payload_len);
+        if (take > 0) {
+            accept_data = true;
+            data_len = @intCast(@min(take, std.math.maxInt(u16)));
+            need_ack = true;
+        } else {
+            need_ack = true; // window full
+        }
+    }
+
+    if (flags.fin) {
+        fin = true;
+        need_ack = true;
+        next = switch (state) {
+            .established => .close_wait,
+            .fin_wait_1 => if (flags.ack and ack == snd_nxt) .closed else .last_ack,
+            .fin_wait_2 => .closed,
+            .close_wait, .last_ack => next,
+            else => next,
+        };
+    }
+
+    return .{
+        .send_ack = need_ack,
+        .accept_data = accept_data,
+        .data_len = data_len,
+        .ack_data = accept_data,
+        .fin = fin,
+        .next = next,
+    };
 }
 
 test "isValidSyn" {
@@ -173,4 +235,52 @@ test "passive syn_received: fin piggyback on handshake ack" {
     try std.testing.expect(a.accept);
     try std.testing.expect(a.send_ack);
     try std.testing.expectEqual(State.close_wait, a.next);
+}
+
+test "established: rst resets" {
+    const a = onEstablishedSegment(.established, .{ .rst = true }, 1, 0, 0, 0, 1, 0, 100);
+    try std.testing.expect(a.reset);
+    try std.testing.expectEqual(State.closed, a.next);
+}
+
+test "established: in-order data acked" {
+    const a = onEstablishedSegment(.established, .{ .ack = true, .psh = true }, 10, 5, 1, 5, 10, 3, 100);
+    try std.testing.expect(a.accept_data);
+    try std.testing.expectEqual(@as(u16, 3), a.data_len);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.established, a.next);
+}
+
+test "established: out-of-order data not accepted" {
+    const a = onEstablishedSegment(.established, .{ .ack = true, .psh = true }, 11, 5, 1, 5, 10, 3, 100);
+    try std.testing.expect(!a.accept_data);
+    try std.testing.expect(a.send_ack);
+}
+
+test "established: fin moves to close_wait" {
+    const a = onEstablishedSegment(.established, .{ .ack = true, .fin = true }, 10, 5, 1, 5, 10, 0, 100);
+    try std.testing.expect(a.fin);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.close_wait, a.next);
+}
+
+test "fin_wait_1: ack of fin moves to fin_wait_2" {
+    const a = onEstablishedSegment(.fin_wait_1, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expectEqual(State.fin_wait_2, a.next);
+}
+
+test "fin_wait_1: fin+ack of fin closes" {
+    const a = onEstablishedSegment(.fin_wait_1, .{ .ack = true, .fin = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expectEqual(State.closed, a.next);
+}
+
+test "fin_wait_2: fin closes" {
+    const a = onEstablishedSegment(.fin_wait_2, .{ .ack = true, .fin = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expect(a.fin);
+    try std.testing.expectEqual(State.closed, a.next);
+}
+
+test "last_ack: ack of fin closes" {
+    const a = onEstablishedSegment(.last_ack, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expectEqual(State.closed, a.next);
 }

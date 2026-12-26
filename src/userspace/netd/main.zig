@@ -1092,7 +1092,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
     if (!abi.net.tcp.verifyChecksum(payload, src_ip, dst_ip)) return;
 
     const sock = tcpLookup(seg.header.dst_port, src_ip, seg.header.src_port) orelse {
-        if (seg.header.flags.syn and !seg.header.flags.ack and !seg.header.flags.rst) {
+        if (abi.net_tcp.isValidSyn(seg.header.flags)) {
             if (tcpListenerLookup(seg.header.dst_port)) |listener| {
                 if (tcpAllocPassiveSocket(listener, src_ip, seg.header.src_port)) |passive| {
                     passive.lock.lock();
@@ -1305,8 +1305,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
 
             if (flags.ack) {
                 // accept ack if it advances snd_una and does not exceed snd_nxt
-                if ((abi.net.tcp.seqBefore(sock.snd_una, seg.header.ack) or seg.header.ack == sock.snd_una) and
-                    !abi.net.tcp.seqBefore(sock.snd_nxt, seg.header.ack))
+                if (abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack))
                 {
                     sock.snd_una = seg.header.ack;
                 }
