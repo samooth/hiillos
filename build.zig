@@ -173,6 +173,7 @@ pub fn build(b: *std.Build) !void {
 
     runQemuProfiler(b, &opts, kernel_elf, hiillos_img);
     runQemu(b, &opts, hiillos_img);
+    runQemuNetTests(b, &opts, hiillos_img);
 
     if (!opts.testing) {
         // a second image with the kernel test runner, booted in QEMU
@@ -322,6 +323,30 @@ fn runQemuTests(
 
     const test_step = b.step("test-kernel", "Run kernel unit tests in QEMU");
     test_step.dependOn(&run_tests.step);
+}
+
+fn runQemuNetTests(
+    b: *std.Build,
+    opts: *const Opts,
+    hiillos_img: std.Build.LazyPath,
+) void {
+    const runner = b.addExecutable(.{
+        .name = "qemu_net_test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/qemu_net_test.zig"),
+            .target = opts.native_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+
+    const run_tests = b.addRunArtifact(runner);
+    run_tests.addFileArg(hiillos_img);
+    run_tests.addArg(opts.ovmf_fd);
+    run_tests.addArg(if (opts.kvm) "kvm" else "tcg");
+
+    const test_step = b.step("net-test", "Run networking integration tests in QEMU");
+    test_step.dependOn(&run_tests.step);
+    test_step.dependOn(b.getInstallStep());
 }
 
 fn createImg(

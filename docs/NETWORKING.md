@@ -159,7 +159,7 @@ already use for `fs://`.
 | M3 | UDP + DHCP + DNS | address leased, `example.com` resolved |
 | M4 | TCP + socket ABI + `tcp://` scheme | done: HTTP GET over TCP in QEMU (`http 10.0.2.2 18080 /`) |
 | M5 | HTTP client + TLS (`https://`) | done: HTTPS GET in QEMU (`http https://10.0.2.2:18443/`) |
-| M6 | hardening: limits, fuzzing, CI (zero-copy follow-up) | parser fuzz tests green, bounds in place, CI green |
+| M6 | hardening: limits, fuzzing, CI, net-test (zero-copy follow-up) | fuzz/parser tests + bounds + `zig build net-test` markers green |
 
 ## Open questions
 
