@@ -1,6 +1,6 @@
 # Networking subsystem plan
 
-Status: M0-M6 done (zero-copy follow-up remains). `src/abi/net.zig` has the packet types, wire formats and
+Status: M0-M6 done; M7 TCP server started (zero-copy follow-up remains). `src/abi/net.zig` has the packet types, wire formats and
 parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) with host unit tests,
 `src/userspace/net_e1000/` is the e1000e driver server and
 `src/userspace/netd/` is the protocol stack. It acquires an IPv4 lease via
@@ -12,8 +12,9 @@ endpoints (a `caps.Sender` returned by `netd`) speaking `SocketProtocol`
 by resolving the target through `netd` and returning the connected socket.
 `coreutils http` performs an HTTP/1.0 GET over `tcp://` (verified in QEMU
 against a host HTTP server on 10.0.2.2). M6 adds parser fuzzing, bounds
-hardening and the QEMU `net-test` integration; full socket zero-copy remains
-the Phase 2 follow-up.
+hardening and the QEMU `net-test` integration. M7 adds TCP server listen/accept
+(`NetdProtocol.Listen` + `ListenerProtocol`) and a QEMU hostfwd echo test;
+full socket zero-copy remains the Phase 2 follow-up.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol
@@ -162,6 +163,7 @@ already use for `fs://`.
 | M4 | TCP + socket ABI + `tcp://` scheme | done: HTTP GET over TCP in QEMU (`http 10.0.2.2 18080 /`) |
 | M5 | HTTP client + TLS (`https://`) | done: HTTPS GET in QEMU (`http https://10.0.2.2:18443/`) |
 | M6 | hardening: limits, fuzzing, CI, net-test (zero-copy follow-up) | fuzz/parser tests + bounds + no-heap-alloc audit + `zig build net-test` markers green |
+| M7 | TCP server (listen/accept) + echo demo | hostfwd echo round-trip in `zig build net-test` green |
 
 ## Open questions
 

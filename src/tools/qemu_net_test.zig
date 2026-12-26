@@ -12,6 +12,7 @@ var saw_resolve = std.atomic.Value(bool).init(false);
 var saw_http_ok = std.atomic.Value(bool).init(false);
 var saw_tls_ok = std.atomic.Value(bool).init(false);
 var saw_https_ok = std.atomic.Value(bool).init(false);
+var saw_tcp_echo = std.atomic.Value(bool).init(false);
 var saw_window_manager = std.atomic.Value(bool).init(false);
 var saw_fault = std.atomic.Value(bool).init(false);
 
@@ -105,7 +106,7 @@ pub fn main(init: std.process.Init) !void {
         "-smp",
         "4",
         "-netdev",
-        "user,id=n0",
+        "user,id=n0,hostfwd=tcp:127.0.0.1:18081-:8080",
         "-device",
         "e1000e,netdev=n0",
     });
@@ -153,16 +154,50 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    std.debug.print("markers: dhcp={} ping={} resolve={} http={} tls={} https={} wm={}\n", .{
+    std.debug.print("markers: dhcp={} ping={} resolve={} http={} tls={} https={} tcp_echo={} wm={}\n", .{
         saw_dhcp.load(.seq_cst),
         saw_ping.load(.seq_cst),
         saw_resolve.load(.seq_cst),
         saw_http_ok.load(.seq_cst),
         saw_tls_ok.load(.seq_cst),
         saw_https_ok.load(.seq_cst),
+        saw_tcp_echo.load(.seq_cst),
         saw_window_manager.load(.seq_cst),
     });
     if (saw_fault.load(.seq_cst) or timed_out.load(.seq_cst) or !done.load(.seq_cst)) std.process.exit(1);
+}
+
+fn tcpEchoClient(io: std.Io) void {
+    std.Io.sleep(io, .fromNanoseconds(200 * std.time.ns_per_ms), .awake) catch {};
+    var child = std.process.spawn(io, .{
+        .argv = &.{
+            "python3", "-c",
+            "import socket,time\n" ++
+                "s=None\n" ++
+                "for _ in range(40):\n" ++
+                " try:\n" ++
+                "  s=socket.create_connection(('127.0.0.1',18081),1)\n" ++
+                "  break\n" ++
+                " except Exception:\n" ++
+                "  time.sleep(0.2)\n" ++
+                "if s is None:\n" ++
+                " raise SystemExit(2)\n" ++
+                "s.sendall(b'hiillos-echo\\n')\n" ++
+                "s.shutdown(socket.SHUT_WR)\n" ++
+                "d=b''\n" ++
+                "while b'hiillos-echo' not in d:\n" ++
+                " c=s.recv(64)\n" ++
+                " if not c:\n" ++
+                "  break\n" ++
+                " d+=c\n" ++
+                "print(d.decode(), end='')\n" ++
+                "raise SystemExit(0 if b'hiillos-echo' in d else 1)\n",
+        },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    }) catch return;
+    _ = child.wait(io) catch {};
 }
 
 fn watchdog(io: std.Io, pid: std.process.Child.Id) void {
@@ -187,6 +222,10 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id) void {
         if (std.mem.indexOf(u8, line, "http: HTTP/1.0 200 OK") != null) saw_http_ok.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "http: tls handshake ok") != null) saw_tls_ok.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "http: ok bytes=") != null and saw_tls_ok.load(.seq_cst)) saw_https_ok.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "tcp-echo: listening on 8080") != null) {
+            if (std.Thread.spawn(.{}, tcpEchoClient, .{io})) |t| t.detach() else |_| {}
+        }
+        if (std.mem.indexOf(u8, line, "tcp-echo: done bytes=") != null) saw_tcp_echo.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "starting window manager") != null) saw_window_manager.store(true, .seq_cst);
 
         if (std.mem.indexOf(u8, line, "invalid opcode") != null or
@@ -198,6 +237,7 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id) void {
         if (!done.load(.seq_cst) and
             saw_dhcp.load(.seq_cst) and saw_ping.load(.seq_cst) and saw_resolve.load(.seq_cst) and
             saw_http_ok.load(.seq_cst) and saw_tls_ok.load(.seq_cst) and saw_https_ok.load(.seq_cst) and
+            saw_tcp_echo.load(.seq_cst) and
             saw_window_manager.load(.seq_cst))
         {
             done.store(true, .seq_cst);

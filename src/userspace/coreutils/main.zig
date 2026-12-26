@@ -26,6 +26,7 @@ pub const Command = enum {
     resolve,
     sh,
     sleep,
+    tcp_echo,
     uptime,
     yes,
 };
@@ -42,6 +43,7 @@ const commands = .{
     .resolve = @import("resolve.zig"),
     .sh = @import("sh.zig"),
     .sleep = @import("sleep.zig"),
+    .tcp_echo = @import("tcp_echo.zig"),
     .uptime = @import("uptime.zig"),
     .yes = @import("yes.zig"),
 };

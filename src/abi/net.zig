@@ -1241,6 +1241,15 @@ pub const NetdProtocol = struct {
         }
     };
 
+    /// listen for inbound TCP connections on `port` and return a listener
+    /// capability (a per-listener IPC sender) speaking `ListenerProtocol`
+    pub const Listen = struct {
+        port: u16 = 0,
+
+        pub const Response = abi.Result(caps.Sender, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
     /// send ICMP echo requests and wait for the replies
     pub const Ping = struct {
         dst: Ipv4,
@@ -1299,6 +1308,27 @@ pub const NetdProtocol = struct {
         Ping,
         Resolve,
         Info,
+        Listen,
+    });
+};
+
+/// API between applications and a listening TCP endpoint returned by
+/// `NetdProtocol.Listen`. `Accept` waits for the next inbound connection and
+/// returns a connected socket capability speaking `SocketProtocol`.
+pub const ListenerProtocol = struct {
+    pub const Accept = struct {
+        pub const Response = abi.Result(caps.Sender, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
+    pub const CloseRequest = struct {
+        pub const Response = abi.Result(void, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
+    pub const Request = lpc.Request(&.{
+        Accept,
+        CloseRequest,
     });
 };
 
