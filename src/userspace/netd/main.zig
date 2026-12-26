@@ -1423,11 +1423,10 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         if (sock.state != .established and sock.state != .close_wait) return error.NotConnected;
     }
 
-    var seq: u32 = 0;
     {
         sock.lock.lock();
         defer sock.lock.unlock();
-        seq = sock.snd_nxt;
+        const seq = sock.snd_nxt;
         const total = abi.net.tcp.min_header_len + chunk_len;
         _ = abi.net.tcp.write(buf[0..total], .{
             .src_port = sock.local_port,
@@ -1452,19 +1451,20 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         if (done) return @intCast(chunk_len);
         if (bad) return error.ConnectionReset;
         sleepNanos(10 * std.time.ns_per_ms);
-        waited += 10;
     }
     return error.TimedOut;
 }
 
-fn tcpRecvBlocking(sock: *TcpSocket, out: []u8) abi.sys.Error!abi.net.SocketProtocol.RecvResponse {
+fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.SocketProtocol.RecvResponse {
+    var limit = max_len;
+    if (limit > abi.net.SocketProtocol.max_chunk) limit = abi.net.SocketProtocol.max_chunk;
+
     var waited: u32 = 0;
     while (waited < 5000) : (waited += 10) {
         sock.lock.lock();
         if (sock.recv_count > 0) {
             var resp: abi.net.SocketProtocol.RecvResponse = .{};
-            const n = sock.recvPop(out);
-            @memcpy(resp.data[0..n], out[0..n]);
+            const n = sock.recvPop(resp.data[0..limit]);
             resp.len = @intCast(n);
             resp.eof = (sock.recv_count == 0 and (sock.recv_eof or sock.state == .close_wait or sock.state == .closed));
             sock.lock.unlock();
@@ -1472,10 +1472,7 @@ fn tcpRecvBlocking(sock: *TcpSocket, out: []u8) abi.sys.Error!abi.net.SocketProt
         }
         const eof = sock.recv_eof or sock.state == .close_wait or sock.state == .closed;
         const rst = sock.recv_rst;
-        const cnt = sock.recv_count;
-        const st = @intFromEnum(sock.state);
         sock.lock.unlock();
-        if (waited % 1000 == 0) log.info("tcpRecv wait cnt={} eof={} st={}", .{ cnt, eof, st });
         if (rst) return error.ConnectionReset;
         if (eof) return .{ .len = 0, .eof = true, .data = @splat(0) };
         sleepNanos(10 * std.time.ns_per_ms);
@@ -1551,9 +1548,8 @@ fn socketRecv(
     daemon: *abi.lpc.Daemon(SocketServer),
     handler: abi.lpc.Handler(abi.net.SocketProtocol.RecvRequest),
 ) !void {
-    var resp: abi.net.SocketProtocol.RecvResponse = .{};
-    const max_len = @min(@as(usize, handler.req.max_len), resp.data.len);
-    resp = tcpRecvBlocking(daemon.ctx.sock, resp.data[0..max_len]) catch |err| {
+    const max_len = @min(@as(usize, handler.req.max_len), @as(usize, abi.net.SocketProtocol.max_chunk));
+    const resp = tcpRecvBlocking(daemon.ctx.sock, max_len) catch |err| {
         handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
         return;
     };
