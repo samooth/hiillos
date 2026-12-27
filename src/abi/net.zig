@@ -493,12 +493,14 @@ pub const dhcp = struct {
         acquired_ns: u128 = 0,
         lease_secs: u32 = 0,
         last_attempt_ns: u128 = 0,
+        retry_count: u8 = 0,
 
         pub fn onBound(self: *LeaseMachine, now: u128, lease: u32) void {
             self.state = .bound;
             self.acquired_ns = now;
             self.lease_secs = lease;
             self.last_attempt_ns = 0;
+            self.retry_count = 0;
         }
 
         pub fn onNakOrExpire(self: *LeaseMachine) void {
@@ -506,29 +508,48 @@ pub const dhcp = struct {
             self.acquired_ns = 0;
             self.lease_secs = 0;
             self.last_attempt_ns = 0;
+            self.retry_count = 0;
         }
 
         pub const Action = enum { none, renew, rebind, restart_discover };
+
+        fn backoffNs(base_ns: u128, retry_count: u8) u128 {
+            var ns = base_ns;
+            var i: u8 = 0;
+            while (i < retry_count and i < 4) : (i += 1) {
+                ns = @min(ns *| 2, 120 * std.time.ns_per_s);
+            }
+            return ns;
+        }
 
         pub fn tick(self: *LeaseMachine, now: u128, min_retry_ns: u128) Action {
             if (self.state == .none or self.state == .expired) return .none;
             const action = nextLeaseAction(self.acquired_ns, self.lease_secs, now);
             switch (action) {
                 .none => {
-                    if (self.state == .renewing or self.state == .rebinding) self.state = .bound;
+                    if (self.state == .renewing or self.state == .rebinding) {
+                        self.state = .bound;
+                        self.retry_count = 0;
+                    }
                     return .none;
                 },
                 .renew => {
                     if (self.state == .rebinding) return .none; // already escalated
-                    if (now -% self.last_attempt_ns < min_retry_ns) return .none;
+                    const wait_ns = backoffNs(min_retry_ns, self.retry_count);
+                    if (self.last_attempt_ns != 0 and now -% self.last_attempt_ns < wait_ns) return .none;
                     self.state = .renewing;
                     self.last_attempt_ns = now;
+                    self.retry_count +|= 1;
                     return .renew;
                 },
                 .rebind => {
-                    if (now -% self.last_attempt_ns < min_retry_ns) return .none;
+                    // escalation resets backoff window
+                    if (self.state != .rebinding) self.retry_count = 0;
+                    const wait_ns = backoffNs(min_retry_ns, self.retry_count);
+                    if (self.last_attempt_ns != 0 and self.state == .rebinding and now -% self.last_attempt_ns < wait_ns) return .none;
                     self.state = .rebinding;
                     self.last_attempt_ns = now;
+                    self.retry_count +|= 1;
                     return .rebind;
                 },
                 .expire => {
@@ -1476,12 +1497,12 @@ test "dhcp lease state machine transitions" {
     // T1 renew
     try std.testing.expectEqual(dhcp.LeaseMachine.Action.renew, m.tick(a + 50 * std.time.ns_per_s, retry));
     try std.testing.expectEqual(dhcp.LeaseState.renewing, m.state);
-    // rate-limited retry
+    // rate-limited retry (backoff)
     try std.testing.expectEqual(dhcp.LeaseMachine.Action.none, m.tick(a + 55 * std.time.ns_per_s, retry));
-    // retry after interval
-    try std.testing.expectEqual(dhcp.LeaseMachine.Action.renew, m.tick(a + 61 * std.time.ns_per_s, retry));
+    // retry after backoff interval (20s after first attempt)
+    try std.testing.expectEqual(dhcp.LeaseMachine.Action.renew, m.tick(a + 70 * std.time.ns_per_s, retry));
 
-    // T2 rebind escalation
+    // T2 rebind escalation (resets retry backoff on escalation)
     try std.testing.expectEqual(dhcp.LeaseMachine.Action.rebind, m.tick(a + 88 * std.time.ns_per_s, retry));
     try std.testing.expectEqual(dhcp.LeaseState.rebinding, m.state);
 
