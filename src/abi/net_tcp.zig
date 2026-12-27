@@ -838,6 +838,19 @@ test "ooo helper: accepts single future in-window segment" {
     try std.testing.expect(canBufferOoo(990, 100, 1000, 10));
 }
 
+test "ooo helper: window boundary/saturation cases" {
+    // exact right edge fits
+    try std.testing.expect(canBufferOoo(1100, 100, 1024, 24));
+    // one byte past right edge does not fit
+    try std.testing.expect(!canBufferOoo(1100, 100, 1024, 25));
+    // left edge before rcv_nxt rejected
+    try std.testing.expect(!canBufferOoo(99, 100, 1024, 10));
+    // zero window rejects all future
+    try std.testing.expect(!canBufferOoo(101, 100, 0, 1));
+    // empty payload: function is permissive (caller decides); boundary still in-window
+    try std.testing.expect(canBufferOoo(101, 100, 1024, 0));
+}
+
 test "close loss recovery: last_ack retransmit until ack of fin" {
     // Passive close: we received FIN, sent ACK+FIN, now in LAST_ACK waiting for ACK of our FIN.
     const state = State.last_ack;

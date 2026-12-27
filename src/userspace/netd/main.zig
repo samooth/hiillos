@@ -416,6 +416,9 @@ var dhcp_expected_xid: u32 = 0;
 var dhcp_reply: DhcpReply = .{};
 var dhcp_wake_seq: std.atomic.Value(u32) = .init(0);
 var dhcp_timeout_count: u32 = 0;
+var dhcp_renew_count: u32 = 0;
+var dhcp_rebind_count: u32 = 0;
+var dhcp_expire_count: u32 = 0;
 
 fn dhcpWake() void {
     _ = dhcp_wake_seq.fetchAdd(1, .release);
@@ -2040,13 +2043,15 @@ fn tcpTimerMain() void {
             switch (action) {
                 .none => {},
                 .renew, .rebind => {
-                    log.info("dhcp: lease action {s}", .{@tagName(action)});
+                    if (action == .renew) dhcp_renew_count += 1 else dhcp_rebind_count += 1;
+                    log.info("dhcp: lease action {s} (renew={} rebind={} expire={})", .{ @tagName(action), dhcp_renew_count, dhcp_rebind_count, dhcp_expire_count });
                     if (!dhcpAcquire()) {
                         log.warn("dhcp: reacquire failed during {s}", .{@tagName(action)});
                     }
                 },
                 .restart_discover => {
-                    log.warn("dhcp: lease expired, restarting discover", .{});
+                    dhcp_expire_count += 1;
+                    log.warn("dhcp: lease expired, restarting discover (renew={} rebind={} expire={})", .{ dhcp_renew_count, dhcp_rebind_count, dhcp_expire_count });
                     leased = false;
                     ready = false;
                     if (!dhcpAcquire()) {
