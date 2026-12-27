@@ -92,9 +92,11 @@ fn macEqual(a: abi.net.Mac, b: abi.net.Mac) bool {
 //
 
 const arp_max = 8;
+const arp_ttl_ns: u128 = 60 * std.time.ns_per_s;
 const ArpEntry = struct {
     ip: abi.net.Ipv4,
     mac: abi.net.Mac,
+    expires_ns: u128,
 };
 
 var arp_entries: [arp_max]?ArpEntry = @splat(null);
@@ -111,22 +113,26 @@ fn arpWait(expected: u32) void {
 }
 
 fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
+    const now = nowNanos();
     arp_lock.lock();
     defer arp_lock.unlock();
 
     for (arp_entries) |maybe_entry| {
         const entry = maybe_entry orelse continue;
-        if (ipEqual(entry.ip, ip)) return entry.mac;
+        if (!ipEqual(entry.ip, ip)) continue;
+        if (entry.expires_ns <= now) continue;
+        return entry.mac;
     }
     return null;
 }
 
 fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
+    const expires_ns = nowNanos() + arp_ttl_ns;
     arp_lock.lock();
     for (&arp_entries) |*maybe_entry| {
         if (maybe_entry.*) |entry| {
             if (ipEqual(entry.ip, ip)) {
-                maybe_entry.* = .{ .ip = ip, .mac = mac_addr };
+                maybe_entry.* = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
                 arp_lock.unlock();
                 arpWake();
                 return;
@@ -134,16 +140,17 @@ fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
         }
     }
 
-    // overwrite the first free slot, or the last one when the cache is full
+    // overwrite the first free/expired slot, or the last one when full
     for (&arp_entries) |*maybe_entry| {
-        if (maybe_entry.* == null) {
-            maybe_entry.* = .{ .ip = ip, .mac = mac_addr };
+        const expired = if (maybe_entry.*) |e| e.expires_ns <= nowNanos() else true;
+        if (maybe_entry.* == null or expired) {
+            maybe_entry.* = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
             arp_lock.unlock();
             arpWake();
             return;
         }
     }
-    arp_entries[arp_max - 1] = .{ .ip = ip, .mac = mac_addr };
+    arp_entries[arp_max - 1] = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
     arp_lock.unlock();
     arpWake();
 }
