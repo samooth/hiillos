@@ -1207,12 +1207,25 @@ pub fn futexWait(
     value: usize,
     flags: FutexFlags,
 ) Error!void {
+    return futexWaitTimeout(addr, value, flags, 0);
+}
+
+/// sleep if the stored value at the given address is the given value.
+/// timeout_ns == 0 means wait forever.
+pub fn futexWaitTimeout(
+    addr: *anyopaque,
+    value: usize,
+    flags: FutexFlags,
+    timeout_ns: u128,
+) Error!void {
     if (builtin.is_test) return;
     while (true) {
         _ = syscall(.futex_wait, .{
             @intFromPtr(addr),
             value,
             flags.asInt(),
+            @as(usize, @truncate(timeout_ns)),
+            @as(usize, @truncate(timeout_ns >> @bitSizeOf(usize))),
         }, .{}) catch |err| switch (err) {
             Error.Retry => {
                 @branchHint(.cold);

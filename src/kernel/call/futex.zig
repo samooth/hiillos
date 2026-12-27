@@ -21,6 +21,10 @@ pub fn wait(
     const futex_ptr = try addr.Virt.fromUser(trap.arg0);
     const value = trap.arg1;
     const flags = abi.sys.FutexFlags.fromInt(@truncate(trap.arg2));
+    const timeout_lo: u64 = @truncate(trap.arg3);
+    const timeout_hi: u64 = @truncate(trap.arg4);
+    const _timeout_ns: u128 = (@as(u128, timeout_hi) << 64) | @as(u128, timeout_lo);
+    _ = _timeout_ns; // TODO: timed futex wake (needs kernel time source + timed queue)
 
     // TODO: sizes other than u32 and private mode
     if (flags.private or flags.size != .bits32) {
