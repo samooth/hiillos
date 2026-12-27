@@ -31,6 +31,14 @@ pub fn sendWindowLen(peer_window: u16, peer_mss: u16, pending_len: usize) usize 
     return @min(@min(wnd, mss), pending_len);
 }
 
+pub fn sendAllowed(snd_una: u32, snd_nxt: u32, peer_window: u16, peer_mss: u16, queued_len: usize) usize {
+    const inflight: u32 = snd_nxt -% snd_una;
+    const wnd: usize = peer_window;
+    if (wnd <= inflight) return 0;
+    const avail = wnd - @as(usize, inflight);
+    return @min(@min(avail, @max(@as(usize, 1), @as(usize, peer_mss))), queued_len);
+}
+
 pub fn writeMssOption(out: *[4]u8, mss: u16) []const u8 {
     out[0] = 2;
     out[1] = 4;
@@ -664,6 +672,18 @@ test "sendWindowLen: respects peer window and mss" {
     try std.testing.expectEqual(@as(usize, 536), sendWindowLen(4096, 536, 1000));
     try std.testing.expectEqual(@as(usize, 0), sendWindowLen(0, 1200, 100));
     try std.testing.expectEqual(@as(usize, 50), sendWindowLen(1000, 1200, 50));
+}
+
+test "sendAllowed: sliding window accounting" {
+    // no inflight
+    try std.testing.expectEqual(@as(usize, 100), sendAllowed(100, 100, 1000, 1200, 100));
+    // inflight consumes window
+    try std.testing.expectEqual(@as(usize, 900), sendAllowed(100, 200, 1000, 1200, 900));
+    try std.testing.expectEqual(@as(usize, 0), sendAllowed(100, 1100, 1000, 1200, 500));
+    // MSS cap
+    try std.testing.expectEqual(@as(usize, 536), sendAllowed(100, 100, 4096, 536, 2000));
+    // zero window
+    try std.testing.expectEqual(@as(usize, 0), sendAllowed(1, 1, 0, 1200, 10));
 }
 
 test "mss option: round trip" {

@@ -1758,22 +1758,26 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
     const win_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
-    var peer_mss: usize = abi.net_tcp.default_mss;
-    var snd_wnd: usize = 0;
+    var chunk_len: usize = 0;
     while (true) {
         tcp_lock.lock();
-        peer_mss = @intCast(sock.peer_mss);
-        snd_wnd = sock.snd_wnd;
+        const peer_mss: u16 = sock.peer_mss;
+        const snd_wnd: u16 = sock.snd_wnd;
+        const snd_una = sock.snd_una;
+        const snd_nxt = sock.snd_nxt;
         const bad = sock.recv_rst or sock.state == .closed;
         const wakew = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (bad) return error.ConnectionReset;
-        if (snd_wnd > 0) break;
+        const allowed = abi.net_tcp.sendAllowed(snd_una, snd_nxt, snd_wnd, peer_mss, data.len);
+        if (allowed > 0) {
+            chunk_len = allowed;
+            break;
+        }
         const noww = nowNanos();
         if (noww >= win_deadline) return error.TimedOut;
         tcpWaitSock(sock, wakew, @max(win_deadline - noww, 1));
     }
-    const chunk_len: usize = abi.net_tcp.sendWindowLen(@intCast(@min(snd_wnd, @as(usize, std.math.maxInt(u16)))), @intCast(@min(peer_mss, @as(usize, std.math.maxInt(u16)))), data.len);
 
     // wait for previous data to be acked
     const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;
