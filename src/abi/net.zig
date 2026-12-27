@@ -1508,6 +1508,14 @@ test "dhcp renew/rebind request encoding" {
     try std.testing.expect(msg.server_id == null);
 }
 
+test "dhcp lease state machine nak/expire resets" {
+    var m = dhcp.LeaseMachine{};
+    m.onBound(1000, 100);
+    m.onNakOrExpire();
+    try std.testing.expectEqual(dhcp.LeaseState.expired, m.state);
+    try std.testing.expectEqual(dhcp.LeaseMachine.Action.none, m.tick(2000, 1));
+}
+
 test "dhcp lease state machine bound clears renewing" {
     var m = dhcp.LeaseMachine{};
     const a: u128 = 0;

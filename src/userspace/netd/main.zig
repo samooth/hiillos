@@ -554,6 +554,13 @@ fn applyDhcpAck(ack: DhcpReply, xid: u32) bool {
     _ = xid;
     if (ack.msg_type != .ack) {
         log.warn("DHCP request rejected (type={})", .{@intFromEnum(ack.msg_type)});
+        if (ack.msg_type == .nak) {
+            dhcp_lease_sm.onNakOrExpire();
+            leased = false;
+            ready = false;
+            lease_secs = 0;
+            lease_acquired_ns = 0;
+        }
         return false;
     }
     local_ip = if (ack.yiaddr.isAny()) local_ip else ack.yiaddr;
@@ -2102,8 +2109,13 @@ fn tcpTimerMain() void {
                     log.info("dhcp: lease action {s} (renew={} rebind={} expire={})", .{ @tagName(action), dhcp_renew_count, dhcp_rebind_count, dhcp_expire_count });
                     const ok = dhcpRenew(action == .rebind);
                     if (!ok) {
-                        log.warn("dhcp: {s} failed, falling back to full acquire", .{@tagName(action)});
-                        _ = dhcpAcquire();
+                        // On failure/NAK keep SM retry window; if lease already expired SM will restart_discover.
+                        log.warn("dhcp: {s} failed (will retry/fallback)", .{@tagName(action)});
+                        if (dhcp_lease_sm.state == .expired) {
+                            leased = false;
+                            ready = false;
+                            _ = dhcpAcquire();
+                        }
                     }
                 },
                 .restart_discover => {
