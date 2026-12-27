@@ -430,15 +430,19 @@ fn dhcpWait(expected: u32, timeout_ns: u128) void {
 }
 
 fn sendDhcp(req: abi.net.dhcp.Request) void {
+    sendDhcpTo(req, abi.net.Ipv4.any, abi.net.Mac.broadcast, abi.net.Ipv4.broadcast);
+}
+
+fn sendDhcpTo(req: abi.net.dhcp.Request, src: abi.net.Ipv4, dst_mac: abi.net.Mac, dst_ip: abi.net.Ipv4) void {
     var buf: [abi.net.dhcp.min_message_len]u8 = undefined;
     const len = abi.net.dhcp.write(&buf, req) catch |err| {
         log.err("could not build DHCP message: {}", .{err});
         return;
     };
     sendUdpFrom(
-        abi.net.Ipv4.any,
-        abi.net.Mac.broadcast,
-        abi.net.Ipv4.broadcast,
+        src,
+        dst_mac,
+        dst_ip,
         abi.net.dhcp.client_port,
         abi.net.dhcp.server_port,
         buf[0..len],
@@ -518,6 +522,57 @@ fn waitDhcpReply(
     dhcp_timeout_count += 1;
     log.warn("DHCP: reply timeout xid=0x{x} want={} (total_timeouts={})", .{ xid, @intFromEnum(want), dhcp_timeout_count });
     return null;
+}
+
+fn dhcpRenew(rebind: bool) bool {
+    if (local_ip.isAny()) return false;
+    const xid: u32 = @truncate(nowNanos());
+    startDhcpWait(xid);
+    const req: abi.net.dhcp.Request = .{
+        .message_type = .request,
+        .xid = xid,
+        .client_mac = mac,
+        .flags = if (rebind) 0x8000 else 0,
+        .ciaddr = local_ip,
+    };
+    if (rebind or dhcp_server_ip.isAny()) {
+        sendDhcpTo(req, local_ip, abi.net.Mac.broadcast, abi.net.Ipv4.broadcast);
+    } else {
+        const dst_mac = resolveMac(dhcp_server_ip) orelse {
+            // fallback to broadcast rebind-style send
+            sendDhcpTo(req, local_ip, abi.net.Mac.broadcast, abi.net.Ipv4.broadcast);
+            const ack = waitDhcpReply(xid, .ack, 1000) orelse return false;
+            return applyDhcpAck(ack, xid);
+        };
+        sendDhcpTo(req, local_ip, dst_mac, dhcp_server_ip);
+    }
+    const ack = waitDhcpReply(xid, .ack, 1000) orelse return false;
+    return applyDhcpAck(ack, xid);
+}
+
+fn applyDhcpAck(ack: DhcpReply, xid: u32) bool {
+    _ = xid;
+    if (ack.msg_type != .ack) {
+        log.warn("DHCP request rejected (type={})", .{@intFromEnum(ack.msg_type)});
+        return false;
+    }
+    local_ip = if (ack.yiaddr.isAny()) local_ip else ack.yiaddr;
+    subnet_mask = ack.subnet_mask orelse subnet_mask;
+    gateway = ack.router orelse gateway;
+    dns_server = ack.dns orelse dns_server;
+    dhcp_server_ip = ack.server_id orelse dhcp_server_ip;
+    lease_secs = ack.lease_time orelse lease_secs;
+    lease_acquired_ns = nowNanos();
+    leased = true;
+    dhcp_lease_sm.onBound(lease_acquired_ns, lease_secs);
+    log.info("DHCP lease renewed/rebound: ip={f} mask={f} gateway={f} dns={f} lease={}s", .{
+        local_ip,
+        subnet_mask,
+        gateway,
+        dns_server,
+        lease_secs,
+    });
+    return true;
 }
 
 fn dhcpAcquire() bool {
@@ -2037,7 +2092,7 @@ fn tcpTimerMain() void {
         }
         tcp_lock.unlock();
 
-        // DHCP lease renew/rebind/expire (state machine, best-effort reacquire)
+        // DHCP lease renew/rebind/expire (state machine)
         if (leased and lease_secs != 0) {
             const action = dhcp_lease_sm.tick(now0, 30 * std.time.ns_per_s);
             switch (action) {
@@ -2045,8 +2100,10 @@ fn tcpTimerMain() void {
                 .renew, .rebind => {
                     if (action == .renew) dhcp_renew_count += 1 else dhcp_rebind_count += 1;
                     log.info("dhcp: lease action {s} (renew={} rebind={} expire={})", .{ @tagName(action), dhcp_renew_count, dhcp_rebind_count, dhcp_expire_count });
-                    if (!dhcpAcquire()) {
-                        log.warn("dhcp: reacquire failed during {s}", .{@tagName(action)});
+                    const ok = dhcpRenew(action == .rebind);
+                    if (!ok) {
+                        log.warn("dhcp: {s} failed, falling back to full acquire", .{@tagName(action)});
+                        _ = dhcpAcquire();
                     }
                 },
                 .restart_discover => {

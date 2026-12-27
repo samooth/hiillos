@@ -1413,6 +1413,24 @@ test "dhcp lease state machine transitions" {
     try std.testing.expectEqual(dhcp.LeaseState.expired, m.state);
 }
 
+test "dhcp renew/rebind request encoding" {
+    var out: [dhcp.min_message_len]u8 = undefined;
+    const len = try dhcp.write(&out, .{
+        .message_type = .request,
+        .xid = 0x11223344,
+        .client_mac = .{ .bytes = .{ 1, 2, 3, 4, 5, 6 } },
+        .flags = 0,
+        .ciaddr = .{ .bytes = .{ 10, 0, 2, 15 } },
+    });
+    try std.testing.expectEqual(@as(usize, dhcp.min_message_len), len);
+    const msg = try dhcp.parse(out[0..len]);
+    try std.testing.expectEqual(dhcp.MessageType.request, msg.message_type.?);
+    try std.testing.expectEqual(@as(u32, 0x11223344), msg.xid);
+    try std.testing.expect(std.mem.eql(u8, &msg.ciaddr.bytes, &.{ 10, 0, 2, 15 }));
+    try std.testing.expect(msg.requested_ip == null);
+    try std.testing.expect(msg.server_id == null);
+}
+
 test "dhcp lease state machine bound clears renewing" {
     var m = dhcp.LeaseMachine{};
     const a: u128 = 0;
