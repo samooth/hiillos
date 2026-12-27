@@ -772,13 +772,24 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
         return error.NotFound;
     };
 
-    var id: u16 = undefined;
+    var id: u16 = 0;
+    var id_ok = false;
     {
         dns_pending_lock.lock();
         defer dns_pending_lock.unlock();
-        dns_next_id +%= 1;
-        id = dns_next_id;
+        var tries: usize = 0;
+        find_id: while (tries < 65535) : (tries += 1) {
+            dns_next_id +%= 1;
+            if (dns_next_id == 0) dns_next_id = 1;
+            for (&dns_pending) |slot| {
+                if (slot.active and slot.id == dns_next_id) continue :find_id;
+            }
+            id = dns_next_id;
+            id_ok = true;
+            break;
+        }
     }
+    if (!id_ok) return error.Retry;
 
     var query: [abi.net.dns.max_message_len]u8 = undefined;
     const query_len = abi.net.dns.writeQuery(&query, id, name) catch |err| {
