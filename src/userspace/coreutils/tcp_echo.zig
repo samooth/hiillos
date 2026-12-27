@@ -14,9 +14,10 @@ pub fn main(ctx: Ctx) !void {
     };
     if (port == 0) return help(ctx);
 
-    var timeout_ms: u32 = 30000;
+    // Accept is event-driven (blocking) on the netd side; timeout is kept for
+    // CLI compatibility but not used as an accept poll interval anymore.
     if (ctx.args.next()) |t| {
-        timeout_ms = std.fmt.parseInt(u32, t, 10) catch 30000;
+        _ = std.fmt.parseInt(u32, t, 10) catch 30000;
     }
 
     var max_connections: u32 = 1;
@@ -43,34 +44,21 @@ pub fn main(ctx: Ctx) !void {
 
     var total: usize = 0;
     var connections: u32 = 0;
-    var elapsed: u32 = 0;
 
-    while (connections < max_connections and elapsed < timeout_ms) {
-        var socket: caps.Sender = undefined;
-        var accepted = false;
-        while (elapsed < timeout_ms) {
-            const accept_resp = abi.lpc.call(abi.net.ListenerProtocol.Accept, .{}, listener) catch |err| {
-                try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
-                _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
-                listener.close();
-                return;
-            };
+    while (connections < max_connections) {
+        const accept_resp = abi.lpc.call(abi.net.ListenerProtocol.Accept, .{}, listener) catch |err| {
+            try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
+            _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
+            listener.close();
+            return;
+        };
 
-            socket = accept_resp.asErrorUnion() catch |err| {
-                if (err == error.Retry) {
-                    abi.time.sleep(20 * std.time.ns_per_ms);
-                    elapsed += 20;
-                    continue;
-                }
-                try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
-                _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
-                listener.close();
-                return;
-            };
-            accepted = true;
-            break;
-        }
-        if (!accepted) break;
+        const socket = accept_resp.asErrorUnion() catch |err| {
+            try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
+            _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
+            listener.close();
+            return;
+        };
 
         connections += 1;
         try ctx.stdout.print("tcp-echo: accepted {}\n", .{connections});

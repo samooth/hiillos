@@ -971,6 +971,28 @@ const TcpListener = struct {
         self.accept_count -= 1;
         return sock;
     }
+
+    fn pushAcceptWaiterLocked(self: *TcpListener, reply: abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response)) bool {
+        for (&self.accept_waiters) |*w| {
+            if (!w.in_use) {
+                w.* = .{ .in_use = true, .reply = reply };
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn popAcceptWaiterLocked(self: *TcpListener) ?abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) {
+        for (&self.accept_waiters) |*w| {
+            if (w.in_use) {
+                w.in_use = false;
+                const reply = w.reply;
+                w.reply = .{};
+                return reply;
+            }
+        }
+        return null;
+    }
 };
 
 var tcp_listeners: [max_tcp_listeners]TcpListener = @splat(.{});
@@ -1028,6 +1050,8 @@ fn tcpWakeListenerTick(listener: *TcpListener) void {
 fn tcpListenerRelease(listener: *TcpListener) void {
     var drained: [tcp_accept_backlog]TcpOutgoing = undefined;
     var drained_n: usize = 0;
+    var waiters: [tcp_accept_waiters_max]abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = undefined;
+    var waiters_n: usize = 0;
 
     tcp_lock.lock();
     if (!listener.in_use) {
@@ -1037,6 +1061,13 @@ fn tcpListenerRelease(listener: *TcpListener) void {
     const port = listener.port;
     listener.closed = true;
     listener.in_use = false;
+
+    while (listener.popAcceptWaiterLocked()) |w| {
+        if (waiters_n < waiters.len) {
+            waiters[waiters_n] = w;
+            waiters_n += 1;
+        }
+    }
 
     // Queued connections were accepted by the handshake but never handed to an
     // application thread. Abort them with RST once the lock is released.
@@ -1066,6 +1097,9 @@ fn tcpListenerRelease(listener: *TcpListener) void {
     listener.resetLocked();
     tcp_lock.unlock();
 
+    for (waiters[0..waiters_n]) |*w| {
+        fulfillAcceptWithError(w, .bad_handle);
+    }
     for (drained[0..drained_n]) |reply| sendTcpOutgoing(reply);
 }
 
@@ -1218,6 +1252,8 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
     const now: u128 = if (abi.net_tcp.isValidSyn(flags)) nowNanos() else 0;
 
     var reply: ?TcpOutgoing = null;
+    var pending_accept_waiter: ?abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = null;
+    var pending_accept_sock: ?*TcpSocket = null;
     tcp_lock.lock();
 
     if (tcpLookupLocked(seg.header.dst_port, src_ip, seg.header.src_port)) |sock| {
@@ -1277,8 +1313,14 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 } else if (action.accept) {
                     const listener_opt = tcpListenerLookupLocked(sock.local_port);
                     var rejected = true;
+                    var handoff_waiter: ?abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = null;
                     if (listener_opt) |listener| {
-                        if (listener.pushLocked(sock)) rejected = false;
+                        handoff_waiter = listener.popAcceptWaiterLocked();
+                        if (handoff_waiter != null) {
+                            rejected = false;
+                        } else if (listener.pushLocked(sock)) {
+                            rejected = false;
+                        }
                     }
 
                     if (rejected) {
@@ -1305,6 +1347,10 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                             sock.recv_eof = true;
                         }
                         if (action.send_ack) reply = tcpAckReplyLocked(sock);
+                        if (handoff_waiter) |w| {
+                            pending_accept_waiter = w;
+                            pending_accept_sock = sock;
+                        }
                     }
                 }
             },
@@ -1345,6 +1391,11 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
         tcpWakeSock(sock);
 
         if (reply) |r| sendTcpOutgoing(r);
+        if (pending_accept_waiter) |*w| {
+            if (pending_accept_sock) |accepted_sock| {
+                fulfillAcceptWithSocket(w, accepted_sock);
+            }
+        }
         return;
     }
 
@@ -1709,31 +1760,14 @@ const ListenerServer = struct {
     pub const Request = abi.net.ListenerProtocol.Request;
 };
 
-fn listenerAccept(
-    daemon: *abi.lpc.Daemon(ListenerServer),
-    handler: abi.lpc.Handler(abi.net.ListenerProtocol.Accept),
-) !void {
-    const listener = daemon.ctx.listener;
-
-    tcp_lock.lock();
-    const pop_result = listener.popLocked();
-    if (pop_result == null) {
-        const closed = listener.closed or !listener.in_use;
-        tcp_lock.unlock();
-        if (closed) {
-            handler.reply.send(.{ .err = .bad_handle });
-            return;
-        }
-        handler.reply.send(.{ .err = .retry });
-        return;
-    }
-    tcp_lock.unlock();
-    const sock = pop_result.?;
-
+fn fulfillAcceptWithSocket(
+    waiter: *abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response),
+    sock: *TcpSocket,
+) void {
     const rx, const tx = caps.channel() catch |err| {
         tcpCloseBlocking(sock);
         tcpRelease(sock);
-        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+        waiter.send(.{ .err = abi.sys.errorToEnum(err) }) catch {};
         return;
     };
 
@@ -1742,7 +1776,7 @@ fn listenerAccept(
         tx.close();
         tcpCloseBlocking(sock);
         tcpRelease(sock);
-        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+        waiter.send(.{ .err = abi.sys.errorToEnum(err) }) catch {};
         return;
     };
 
@@ -1751,12 +1785,71 @@ fn listenerAccept(
         tx.close();
         tcpCloseBlocking(sock);
         tcpRelease(sock);
-        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+        waiter.send(.{ .err = abi.sys.errorToEnum(err) }) catch {};
         return;
     };
 
     log.info("tcp accepted {f}:{} -> local {}", .{ sock.remote_ip, sock.remote_port, sock.local_port });
-    handler.reply.send(.{ .ok = tx });
+    waiter.send(.{ .ok = tx }) catch {};
+}
+
+fn fulfillAcceptWithError(
+    waiter: *abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response),
+    err: abi.sys.ErrorEnum,
+) void {
+    waiter.send(.{ .err = err }) catch {};
+}
+
+fn listenerAccept(
+    daemon: *abi.lpc.Daemon(ListenerServer),
+    handler: abi.lpc.Handler(abi.net.ListenerProtocol.Accept),
+) !void {
+    const listener = daemon.ctx.listener;
+
+    // Fast path: a connection is already queued.
+    tcp_lock.lock();
+    const pop_result = listener.popLocked();
+    const closed_now = listener.closed or !listener.in_use;
+    tcp_lock.unlock();
+
+    if (pop_result) |sock| {
+        var detached = handler.reply.detach() catch {
+            tcpCloseBlocking(sock);
+            tcpRelease(sock);
+            return;
+        };
+        fulfillAcceptWithSocket(&detached, sock);
+        return;
+    }
+    if (closed_now) {
+        handler.reply.send(.{ .err = .bad_handle });
+        return;
+    }
+
+    // No pending connection: park the reply until processTcp enqueues one or
+    // the listener is closed. Detach first (syscall) so tcp_lock is not held.
+    var detached = handler.reply.detach() catch {
+        handler.reply.send(.{ .err = .internal });
+        return;
+    };
+
+    tcp_lock.lock();
+    if (listener.closed or !listener.in_use) {
+        tcp_lock.unlock();
+        fulfillAcceptWithError(&detached, .bad_handle);
+        return;
+    }
+    if (listener.popLocked()) |sock| {
+        tcp_lock.unlock();
+        fulfillAcceptWithSocket(&detached, sock);
+        return;
+    }
+    if (!listener.pushAcceptWaiterLocked(detached)) {
+        tcp_lock.unlock();
+        fulfillAcceptWithError(&detached, .retry);
+        return;
+    }
+    tcp_lock.unlock();
 }
 
 fn listenerClose(
