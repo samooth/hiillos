@@ -243,20 +243,56 @@ pub const OooSlot = struct {
 };
 
 pub fn storeOoo(slots: []OooSlot, seq: u32, payload: []const u8, fin: bool) bool {
+    const n: u16 = @intCast(@min(payload.len, default_mss));
+    const end = seq +% @as(u32, n);
+
+    // duplicate/contained or overlap-merge into existing slot when contiguous
+    for (slots) |*slot| {
+        if (!slot.valid) continue;
+        const slot_end = slot.seq +% @as(u32, slot.len);
+        if (seq == slot.seq) return true; // duplicate start
+        // contiguous append: existing ends where new starts
+        if (slot_end == seq) {
+            const can_add = @min(@as(usize, n), slot.data.len - @as(usize, slot.len));
+            if (can_add > 0) {
+                @memcpy(slot.data[@as(usize, slot.len)..][0..can_add], payload[0..can_add]);
+                slot.len +%= @intCast(can_add);
+            }
+            if (fin and can_add == n) slot.fin = true;
+            return true;
+        }
+        // contiguous prepend: new ends where existing starts
+        if (end == slot.seq) {
+            const total = @as(usize, n) + @as(usize, slot.len);
+            if (total <= slot.data.len) {
+                // shift existing right
+                var j: usize = @as(usize, slot.len);
+                while (j > 0) {
+                    j -= 1;
+                    slot.data[@as(usize, n) + j] = slot.data[j];
+                }
+                @memcpy(slot.data[0..n], payload[0..n]);
+                slot.seq = seq;
+                slot.len = @intCast(total);
+                // keep existing fin (it was at end)
+                return true;
+            }
+        }
+    }
+
     var free: ?*OooSlot = null;
     for (slots) |*slot| {
-        if (slot.valid) {
-            if (slot.seq == seq) return true; // duplicate
-        } else if (free == null) {
+        if (!slot.valid) {
             free = slot;
+            break;
         }
     }
     const s = free orelse return false;
     s.* = .{};
     s.valid = true;
     s.seq = seq;
-    s.len = @intCast(@min(payload.len, s.data.len));
-    s.fin = fin and s.len == payload.len;
+    s.len = n;
+    s.fin = fin and s.len == @as(u16, @intCast(@min(payload.len, default_mss)));
     @memcpy(s.data[0..s.len], payload[0..s.len]);
     return true;
 }
@@ -952,16 +988,27 @@ test "congestion: slow start then avoidance and loss" {
     try std.testing.expect(c.cwnd >= 1000);
 }
 
+test "ooo store: merges contiguous segments" {
+    var slots: [8]OooSlot = @splat(.{});
+    try std.testing.expect(storeOoo(&slots, 100, "ABC", false));
+    // append contiguous
+    try std.testing.expect(storeOoo(&slots, 103, "DEF", false));
+    const s = takeOooInOrder(&slots, 100).?;
+    try std.testing.expectEqual(@as(u16, 6), s.len);
+    try std.testing.expectEqualStrings("ABCDEF", s.data[0..s.len]);
+}
+
 test "ooo store: bounded 8-slot saturation and in-order take" {
     var slots: [8]OooSlot = @splat(.{});
     var seq: u32 = 100;
     var i: usize = 0;
     while (i < 8) : (i += 1) {
+        // spaced by 2 so they are non-contiguous and each takes a slot
         try std.testing.expect(storeOoo(&slots, seq, "x", false));
-        seq +%= 1;
+        seq +%= 2;
     }
     // saturated
-    try std.testing.expect(!storeOoo(&slots, 200, "y", false));
+    try std.testing.expect(!storeOoo(&slots, 300, "y", false));
     // duplicate ok
     try std.testing.expect(storeOoo(&slots, 100, "x", false));
     // in-order take
@@ -969,9 +1016,9 @@ test "ooo store: bounded 8-slot saturation and in-order take" {
     try std.testing.expectEqual(@as(u16, 1), s0.len);
     s0.valid = false;
     try std.testing.expect(takeOooInOrder(&slots, 100) == null);
-    try std.testing.expect(takeOooInOrder(&slots, 101) != null);
+    try std.testing.expect(takeOooInOrder(&slots, 102) != null);
     // freed slot allows new store
-    try std.testing.expect(storeOoo(&slots, 200, "z", false));
+    try std.testing.expect(storeOoo(&slots, 300, "z", false));
 }
 
 test "ooo trim: future and overlap cases" {
