@@ -109,6 +109,17 @@ pub fn seqInWindow(seq: u32, rcv_nxt: u32, window: u32) bool {
     return (seq -% rcv_nxt) < window;
 }
 
+/// One-segment OOO acceptance: only the next expected seq is accepted now,
+/// but a single future in-window segment can be buffered by caller.
+pub fn canBufferOoo(seq: u32, rcv_nxt: u32, window: u32, payload_len: usize) bool {
+    if (seq == rcv_nxt) return false;
+    if (!seqInWindow(seq, rcv_nxt, window)) return false;
+    // must fit fully in window
+    const off: u32 = seq -% rcv_nxt;
+    const end: u32 = off +% @as(u32, @intCast(@min(payload_len, std.math.maxInt(u32))));
+    return end <= window;
+}
+
 pub fn isStale(now: u128, since: u128, timeout_ns: u128) bool {
     return since != 0 and now -% since > timeout_ns;
 }
@@ -664,6 +675,14 @@ test "synchronized: time_wait acking stays in time_wait" {
     try std.testing.expect(!a.accept_data);
     try std.testing.expect(!a.accept_fin);
     try std.testing.expectEqual(State.time_wait, a.next);
+}
+
+test "ooo helper: accepts single future in-window segment" {
+    try std.testing.expect(!canBufferOoo(100, 100, 1000, 10)); // in-order
+    try std.testing.expect(canBufferOoo(110, 100, 1000, 10));
+    try std.testing.expect(!canBufferOoo(2000, 100, 1000, 10)); // outside window
+    try std.testing.expect(!canBufferOoo(1090, 100, 1000, 20)); // does not fit
+    try std.testing.expect(canBufferOoo(990, 100, 1000, 10));
 }
 
 test "close loss recovery: last_ack retransmit until ack of fin" {
