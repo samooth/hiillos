@@ -23,6 +23,7 @@ pub const syn_ack_max_retries: u8 = 5;
 pub const data_retransmit_interval_ns: u128 = 500 * std.time.ns_per_ms;
 pub const data_max_retries: u8 = 6;
 pub const time_wait_ns: u128 = 2 * std.time.ns_per_s;
+pub const default_mss: usize = 1200;
 
 pub const RetransmitAction = enum {
     none,
@@ -617,6 +618,11 @@ test "timer: retransmitAction boundaries" {
 test "timer: time_wait constant is bounded" {
     try std.testing.expect(time_wait_ns > 0);
     try std.testing.expect(time_wait_ns <= 60 * std.time.ns_per_s);
+}
+
+test "mss: default is bounded for ethernet frame" {
+    try std.testing.expect(default_mss > 0);
+    try std.testing.expect(default_mss <= 1460);
 }
 
 test "timer: time_wait expiry" {

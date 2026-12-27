@@ -921,7 +921,7 @@ const TcpSocket = struct {
     pending_seq: u32 = 0,
     pending_len: usize = 0, // payload bytes (SYN/FIN counted separately)
     pending_flags: abi.net.tcp.Flags = .{},
-    pending_payload: [1200]u8 = @splat(0),
+    pending_payload: [abi.net_tcp.default_mss]u8 = @splat(0),
     pending_last_ns: u128 = 0,
     pending_retries: u8 = 0,
     rto: abi.net_tcp.Rto = .{},
@@ -932,7 +932,7 @@ const TcpSocket = struct {
     ooo_seq: u32 = 0,
     ooo_len: u16 = 0,
     ooo_fin: bool = false,
-    ooo_data: [1200]u8 = @splat(0),
+    ooo_data: [abi.net_tcp.default_mss]u8 = @splat(0),
 
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
@@ -1702,7 +1702,7 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     const remote_ip = sock.remote_ip;
     const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
-    const chunk_len: usize = @min(data.len, 1200);
+    const chunk_len: usize = @min(data.len, abi.net_tcp.default_mss);
 
     // wait for previous data to be acked
     const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;
@@ -1910,7 +1910,7 @@ fn tcpTimerMain() void {
         var pending: [max_tcp_sockets]TcpOutgoing = undefined;
         var pending_n: usize = 0;
         var reaped: usize = 0;
-        const PendingData = struct { out: TcpOutgoing, payload: [1200]u8 = @splat(0), len: usize = 0 };
+        const PendingData = struct { out: TcpOutgoing, payload: [abi.net_tcp.default_mss]u8 = @splat(0), len: usize = 0 };
         var pending_data: [max_tcp_sockets]PendingData = undefined;
         var pending_data_n: usize = 0;
 
