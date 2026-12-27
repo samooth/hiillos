@@ -764,6 +764,15 @@ pub const tcp = struct {
     };
 
     pub fn parse(bytes: []const u8) !struct { header: Header, payload: []const u8 } {
+        const parsed = try parseWithOptions(bytes);
+        return .{ .header = parsed.header, .payload = parsed.payload };
+    }
+
+    pub fn parseWithOptions(bytes: []const u8) !struct {
+        header: Header,
+        options: []const u8,
+        payload: []const u8,
+    } {
         if (bytes.len < min_header_len) return error.Truncated;
 
         const data_offset = @as(usize, bytes[12] >> 4) * 4;
@@ -780,6 +789,7 @@ pub const tcp = struct {
                 .window = readU16(bytes, 14),
                 .urgent = readU16(bytes, 18),
             },
+            .options = bytes[min_header_len..data_offset],
             .payload = bytes[data_offset..],
         };
     }

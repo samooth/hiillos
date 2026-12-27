@@ -934,6 +934,7 @@ const TcpSocket = struct {
     pending_retries: u8 = 0,
     rto: abi.net_tcp.Rto = .{},
     time_wait_since_ns: u128 = 0,
+    peer_mss: u16 = @intCast(abi.net_tcp.default_mss),
 
     // Bounded out-of-order buffer (small fixed slots).
     ooo_slots: [4]TcpOooSlot = @splat(.{}),
@@ -962,6 +963,7 @@ const TcpSocket = struct {
         self.pending_retries = 0;
         self.rto = .{};
         self.time_wait_since_ns = 0;
+        self.peer_mss = @intCast(abi.net_tcp.default_mss);
         self.ooo_slots = @splat(.{});
         _ = self.wake_seq.fetchAdd(1, .release);
     }
@@ -1373,7 +1375,7 @@ fn sendTcpReset(
 
 fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) void {
     if (!ipEqual(dst_ip, local_ip)) return;
-    const seg = abi.net.tcp.parse(payload) catch return;
+    const seg = abi.net.tcp.parseWithOptions(payload) catch return;
     if (!abi.net.tcp.verifyChecksum(payload, src_ip, dst_ip)) return;
 
     const flags = seg.header.flags;
@@ -1406,6 +1408,9 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 } else if (flags.syn and flags.ack) {
                     sock.rcv_nxt = seg.header.seq +% 1;
                     sock.snd_una = seg.header.ack;
+                    if (abi.net_tcp.parseMssOption(seg.options)) |mss| {
+                        sock.peer_mss = @max(@as(u16, 536), @min(mss, @as(u16, abi.net_tcp.default_mss)));
+                    }
                     if (sock.pending_valid and sock.pending_retries == 0 and sock.pending_last_ns != 0) {
                         sock.rto.sample(nowNanos() -% sock.pending_last_ns);
                     }
@@ -1417,6 +1422,9 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     // ISN and move to syn_received-like behavior by sending SYN-ACK.
                     // Minimal stack: accept by replying SYN-ACK and waiting for ACK.
                     sock.rcv_nxt = seg.header.seq +% 1;
+                    if (abi.net_tcp.parseMssOption(seg.options)) |mss| {
+                        sock.peer_mss = @max(@as(u16, 536), @min(mss, @as(u16, abi.net_tcp.default_mss)));
+                    }
                     sock.state = .syn_received;
                     sock.state_since_ns = nowNanos();
                     sock.last_syn_ack_ns = sock.state_since_ns;
@@ -1633,6 +1641,9 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 seg.header.seq,
                 now,
             )) |passive| {
+                if (abi.net_tcp.parseMssOption(seg.options)) |mss| {
+                    passive.peer_mss = @max(@as(u16, 536), @min(mss, @as(u16, abi.net_tcp.default_mss)));
+                }
                 reply = tcpSynAckReplyLocked(passive);
                 tcp_lock.unlock();
                 if (reply) |r| sendTcpOutgoing(r);
@@ -1728,7 +1739,10 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     const remote_ip = sock.remote_ip;
     const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
-    const chunk_len: usize = @min(data.len, abi.net_tcp.default_mss);
+    tcp_lock.lock();
+    const peer_mss: usize = @intCast(sock.peer_mss);
+    tcp_lock.unlock();
+    const chunk_len: usize = @min(data.len, @min(peer_mss, abi.net_tcp.default_mss));
 
     // wait for previous data to be acked
     const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;

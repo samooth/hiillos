@@ -25,6 +25,26 @@ pub const data_max_retries: u8 = 6;
 pub const time_wait_ns: u128 = 2 * std.time.ns_per_s;
 pub const default_mss: usize = 1200;
 
+pub fn parseMssOption(options: []const u8) ?u16 {
+    var i: usize = 0;
+    while (i < options.len) {
+        const kind = options[i];
+        if (kind == 0) break; // EOL
+        if (kind == 1) { // NOP
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= options.len) break;
+        const len = options[i + 1];
+        if (len < 2 or i + len > options.len) break;
+        if (kind == 2 and len == 4) {
+            return (@as(u16, options[i + 2]) << 8) | options[i + 3];
+        }
+        i += len;
+    }
+    return null;
+}
+
 pub const RetransmitAction = enum {
     none,
     retransmit,
@@ -623,6 +643,13 @@ test "timer: time_wait constant is bounded" {
 test "mss: default is bounded for ethernet frame" {
     try std.testing.expect(default_mss > 0);
     try std.testing.expect(default_mss <= 1460);
+}
+
+test "mss option: parses common layouts" {
+    const opts = [_]u8{ 0x02, 0x04, 0x05, 0xb4, 0x01, 0x01, 0x04, 0x02 }; // MSS 1460 + NOPs + SACK permitted
+    try std.testing.expectEqual(@as(?u16, 1460), parseMssOption(&opts));
+    try std.testing.expectEqual(@as(?u16, null), parseMssOption(&[_]u8{ 0x01, 0x01, 0x00 }));
+    try std.testing.expectEqual(@as(?u16, null), parseMssOption(&[_]u8{ 0x02, 0x04, 0x05 })); // truncated
 }
 
 test "timer: time_wait expiry" {
