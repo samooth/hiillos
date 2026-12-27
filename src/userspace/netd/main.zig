@@ -128,6 +128,12 @@ fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
     return null;
 }
 
+fn arpPendingClear(ip: abi.net.Ipv4) void {
+    arp_req_lock.lock();
+    arp_pending.clear(ip);
+    arp_req_lock.unlock();
+}
+
 fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
     const expires_ns = nowNanos() + arp_ttl_ns;
     arp_lock.lock();
@@ -136,6 +142,7 @@ fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
             if (ipEqual(entry.ip, ip)) {
                 maybe_entry.* = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
                 arp_lock.unlock();
+                arpPendingClear(ip);
                 arpWake();
                 return;
             }
@@ -148,12 +155,14 @@ fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
         if (maybe_entry.* == null or expired) {
             maybe_entry.* = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
             arp_lock.unlock();
+            arpPendingClear(ip);
             arpWake();
             return;
         }
     }
     arp_entries[arp_max - 1] = .{ .ip = ip, .mac = mac_addr, .expires_ns = expires_ns };
     arp_lock.unlock();
+    arpPendingClear(ip);
     arpWake();
 }
 
@@ -2510,8 +2519,7 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
 
 //
 
-var arp_last_req_ns: u128 = 0;
-var arp_last_req_ip: abi.net.Ipv4 = abi.net.Ipv4.any;
+var arp_pending: abi.net.arp.PendingTable = .{};
 var arp_req_lock: abi.thread.Mutex = .{};
 var arp_timeout_count: u32 = 0;
 
@@ -2522,26 +2530,39 @@ fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
     for (0..5) |_| {
         const now = nowNanos();
         arp_req_lock.lock();
-        const same_ip = ipEqual(arp_last_req_ip, ip);
-        const recent = same_ip and now -% arp_last_req_ns < 200 * std.time.ns_per_ms;
-        if (!recent) {
-            arp_last_req_ip = ip;
-            arp_last_req_ns = now;
-        }
+        const do_send = arp_pending.shouldSend(ip, now, 200 * std.time.ns_per_ms);
         arp_req_lock.unlock();
-        if (!recent) sendArpRequest(ip);
+        if (do_send) sendArpRequest(ip);
 
         const deadline = nowNanos() + 500 * std.time.ns_per_ms;
         while (nowNanos() < deadline) {
-            if (arpLookup(ip)) |m| return m;
+            if (arpLookup(ip)) |m| {
+                arp_req_lock.lock();
+                arp_pending.clear(ip);
+                arp_req_lock.unlock();
+                return m;
+            }
             const seq = arp_wake_seq.load(.acquire);
-            if (arpLookup(ip)) |m| return m;
+            if (arpLookup(ip)) |m| {
+                arp_req_lock.lock();
+                arp_pending.clear(ip);
+                arp_req_lock.unlock();
+                return m;
+            }
             const rem = if (deadline > nowNanos()) deadline - nowNanos() else 0;
             arpWait(seq, @max(rem, 1));
         }
-        if (arpLookup(ip)) |m| return m;
+        if (arpLookup(ip)) |m| {
+            arp_req_lock.lock();
+            arp_pending.clear(ip);
+            arp_req_lock.unlock();
+            return m;
+        }
     }
     arp_timeout_count += 1;
+    arp_req_lock.lock();
+    arp_pending.clear(ip);
+    arp_req_lock.unlock();
     log.warn("ARP: resolve timeout for {f} (total_timeouts={})", .{ ip, arp_timeout_count });
     return null;
 }

@@ -151,6 +151,52 @@ pub const eth = struct {
 
 pub const arp = struct {
     pub const packet_len = 28;
+
+    pub const Pending = struct {
+        ip: Ipv4 = Ipv4.any,
+        last_sent_ns: u128 = 0,
+        active: bool = false,
+    };
+
+    pub const PendingTable = struct {
+        slots: [4]Pending = @splat(.{}),
+
+        pub fn shouldSend(self: *PendingTable, target: Ipv4, now_ns: u128, interval_ns: u128) bool {
+            for (&self.slots) |*s| {
+                if (s.active and ipv4Eql(s.ip, target)) {
+                    if (now_ns -% s.last_sent_ns < interval_ns) return false;
+                    s.last_sent_ns = now_ns;
+                    return true;
+                }
+            }
+            // new entry: reuse inactive or oldest
+            var victim: usize = 0;
+            var oldest: u128 = std.math.maxInt(u128);
+            for (&self.slots, 0..) |*s, i| {
+                if (!s.active) {
+                    victim = i;
+                    oldest = 0;
+                    break;
+                }
+                if (s.last_sent_ns < oldest) {
+                    oldest = s.last_sent_ns;
+                    victim = i;
+                }
+            }
+            self.slots[victim] = .{ .ip = target, .last_sent_ns = now_ns, .active = true };
+            return true;
+        }
+
+        pub fn clear(self: *PendingTable, target: Ipv4) void {
+            for (&self.slots) |*s| {
+                if (s.active and ipv4Eql(s.ip, target)) s.active = false;
+            }
+        }
+    };
+
+    fn ipv4Eql(a: Ipv4, b: Ipv4) bool {
+        return std.mem.eql(u8, &a.bytes, &b.bytes);
+    }
     pub const Opcode = enum(u16) {
         request = 1,
         reply = 2,
@@ -1238,6 +1284,37 @@ test "host:port parsing for tcp URIs" {
     try std.testing.expectError(error.InvalidAddress, parseHostPort(":80"));
     try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:0"));
     try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:http"));
+}
+
+test "arp pending table: per-ip dedupe and multi-ip" {
+    var t = arp.PendingTable{};
+    const a = Ipv4{ .bytes = .{ 10, 0, 2, 2 } };
+    const b = Ipv4{ .bytes = .{ 10, 0, 2, 3 } };
+    try std.testing.expect(t.shouldSend(a, 100, 50));
+    try std.testing.expect(!t.shouldSend(a, 120, 50)); // deduped
+    try std.testing.expect(t.shouldSend(a, 160, 50)); // interval passed
+    try std.testing.expect(t.shouldSend(b, 161, 50)); // different IP independent
+    try std.testing.expect(!t.shouldSend(b, 170, 50));
+    t.clear(a);
+    try std.testing.expect(t.shouldSend(a, 171, 50)); // cleared
+}
+
+test "arp pending table: bounded slots reuse oldest" {
+    var t = arp.PendingTable{};
+    const ips = [_]Ipv4{
+        .{ .bytes = .{ 1, 0, 0, 1 } },
+        .{ .bytes = .{ 1, 0, 0, 2 } },
+        .{ .bytes = .{ 1, 0, 0, 3 } },
+        .{ .bytes = .{ 1, 0, 0, 4 } },
+        .{ .bytes = .{ 1, 0, 0, 5 } },
+    };
+    for (ips[0..4], 0..) |ip_addr, i| {
+        try std.testing.expect(t.shouldSend(ip_addr, @intCast(100 + i), 1000));
+    }
+    // table full (4 slots), new IP reuses oldest (ip[0], ts 100)
+    try std.testing.expect(t.shouldSend(ips[4], 200, 1000));
+    // ip[0] was evicted, so it can be sent again (will take a slot)
+    try std.testing.expect(t.shouldSend(ips[0], 201, 1000));
 }
 
 test "dhcp lease timers" {
