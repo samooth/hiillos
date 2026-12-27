@@ -680,13 +680,15 @@ var dns_pending_lock: abi.thread.Mutex = .{};
 var dns_wake_seq: std.atomic.Value(u32) = .init(0);
 var dns_timeout_count: u32 = 0;
 var dns_cache_hit_count: u32 = 0;
+var dns_resolve_ok_count: u32 = 0;
 var arp_cache_hit_count: u32 = 0;
+var ping_reply_count: u32 = 0;
 var tcp_accept_count: u32 = 0;
 var tcp_accept_waiter_full_count: u32 = 0;
 var tcp_backlog_full_count: u32 = 0;
 
 fn logNetdStats() void {
-    log.info("netd: stats arp_timeouts={} dns_timeouts={} dhcp_timeouts={} dhcp_renew={} dhcp_rebind={} dhcp_expire={} tcp_accept_waiter_full={} tcp_backlog_full={} arp_cache_hits={} dns_cache_hits={} tcp_accepts={}", .{
+    log.info("netd: stats arp_timeouts={} dns_timeouts={} dhcp_timeouts={} dhcp_renew={} dhcp_rebind={} dhcp_expire={} tcp_accept_waiter_full={} tcp_backlog_full={} arp_cache_hits={} dns_cache_hits={} dns_resolves={} ping_replies={} tcp_accepts={}", .{
         arp_timeout_count,
         dns_timeout_count,
         dhcp_timeout_count,
@@ -697,6 +699,8 @@ fn logNetdStats() void {
         tcp_backlog_full_count,
         arp_cache_hit_count,
         dns_cache_hit_count,
+        dns_resolve_ok_count,
+        ping_reply_count,
         tcp_accept_count,
     });
 }
@@ -951,6 +955,7 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
                 answer.ttl,
             });
             dnsCacheInsert(name, answer.addr, answer.ttl);
+            dns_resolve_ok_count += 1;
             return answer.addr;
         }
         dns_timeout_count += 1;
@@ -2627,7 +2632,10 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
                 }
             }
             ping_lock.unlock();
-            if (matched) pingWake();
+            if (matched) {
+                ping_reply_count += 1;
+                pingWake();
+            }
             log.info("echo reply from {f} id={} seq={}", .{ src_ip, echo.id, echo.seq });
         },
         else => {},

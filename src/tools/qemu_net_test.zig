@@ -8,6 +8,9 @@ var timed_out = std.atomic.Value(bool).init(false);
 var done = std.atomic.Value(bool).init(false);
 var saw_dhcp = std.atomic.Value(bool).init(false);
 var saw_netd_stats = std.atomic.Value(bool).init(false);
+var saw_stats_dns = std.atomic.Value(bool).init(false);
+var saw_stats_ping = std.atomic.Value(bool).init(false);
+var saw_stats_tcp = std.atomic.Value(bool).init(false);
 var saw_ping = std.atomic.Value(bool).init(false);
 var saw_resolve = std.atomic.Value(bool).init(false);
 var saw_http_ok = std.atomic.Value(bool).init(false);
@@ -220,7 +223,10 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id, client_
         std.debug.print("{s}\n", .{line});
 
         if (std.mem.indexOf(u8, line, "DHCP lease:") != null) saw_dhcp.store(true, .seq_cst);
-        if (std.mem.indexOf(u8, line, "tcp_accepts=5") != null) saw_netd_stats.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "dns_resolves=1") != null) saw_stats_dns.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "ping_replies=1") != null) saw_stats_ping.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "tcp_accepts=5") != null) saw_stats_tcp.store(true, .seq_cst);
+        if (saw_stats_dns.load(.seq_cst) and saw_stats_ping.load(.seq_cst) and saw_stats_tcp.load(.seq_cst)) saw_netd_stats.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "ping 10.0.2.2: sent 1 received 1") != null) saw_ping.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "resolve example.com ->") != null) saw_resolve.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "http: HTTP/1.0 200 OK") != null) saw_http_ok.store(true, .seq_cst);
