@@ -158,9 +158,10 @@ fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
 //
 
 const ping_id: u16 = 0x1234;
+const ping_pending_max = 8;
+const PingSlot = struct { in_use: bool = false, seq: u16 = 0, replied: bool = false };
 var ping_lock: abi.thread.Mutex = .{};
-var ping_wait_seq: u16 = 0;
-var ping_replied: bool = false;
+var ping_slots: [ping_pending_max]PingSlot = @splat(.{});
 var ping_wake_seq: std.atomic.Value(u32) = .init(0);
 
 fn pingWake() void {
@@ -2444,9 +2445,14 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
         .echo_reply => {
             var matched = false;
             ping_lock.lock();
-            if (echo.id == ping_id and echo.seq == ping_wait_seq) {
-                ping_replied = true;
-                matched = true;
+            if (echo.id == ping_id) {
+                for (&ping_slots) |*slot| {
+                    if (slot.in_use and slot.seq == echo.seq) {
+                        slot.replied = true;
+                        matched = true;
+                        break;
+                    }
+                }
             }
             ping_lock.unlock();
             if (matched) pingWake();
@@ -2494,28 +2500,54 @@ fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
     return null;
 }
 
+fn pingRegister(seq: u16) bool {
+    ping_lock.lock();
+    defer ping_lock.unlock();
+    for (&ping_slots) |*slot| {
+        if (!slot.in_use) {
+            slot.* = .{ .in_use = true, .seq = seq, .replied = false };
+            return true;
+        }
+    }
+    return false;
+}
+
+fn pingTakeReply(seq: u16) bool {
+    ping_lock.lock();
+    defer ping_lock.unlock();
+    for (&ping_slots) |*slot| {
+        if (slot.in_use and slot.seq == seq) {
+            if (slot.replied) {
+                slot.in_use = false;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn pingClear(seq: u16) void {
+    ping_lock.lock();
+    defer ping_lock.unlock();
+    for (&ping_slots) |*slot| {
+        if (slot.in_use and slot.seq == seq) slot.in_use = false;
+    }
+}
+
 fn waitForPingReply(seq: u16) bool {
     const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
     while (nowNanos() < deadline) {
-        ping_lock.lock();
-        if (ping_replied and ping_wait_seq == seq) {
-            ping_replied = false;
-            ping_lock.unlock();
-            return true;
-        }
+        if (pingTakeReply(seq)) return true;
         const wake = ping_wake_seq.load(.acquire);
-        ping_lock.unlock();
+        if (pingTakeReply(seq)) return true;
         const now = nowNanos();
         const rem = if (deadline > now) deadline - now else 0;
         pingWait(wake, @max(rem, 1));
     }
-    ping_lock.lock();
-    defer ping_lock.unlock();
-    if (ping_replied and ping_wait_seq == seq) {
-        ping_replied = false;
-        return true;
-    }
+    if (pingTakeReply(seq)) return true;
     log.warn("ping: timeout seq={} ", .{seq});
+    pingClear(seq);
     return false;
 }
 
@@ -2656,21 +2688,23 @@ fn pingRequest(
     var sent: u16 = 0;
     var received: u16 = 0;
 
+    // Pipelined: send all (bounded) then collect replies.
+    var seqs: [ping_pending_max]u16 = @splat(0);
+    var n: usize = 0;
     var i: u16 = 1;
-    while (i <= req.count) : (i += 1) {
-        ping_lock.lock();
-        ping_wait_seq = i;
-        ping_replied = false;
-        ping_lock.unlock();
-
+    while (i <= req.count and n < seqs.len) : (i += 1) {
+        if (!pingRegister(i)) break;
         sendEchoRequest(dst_mac, req.dst, i);
+        seqs[n] = i;
+        n += 1;
         sent += 1;
-
-        if (waitForPingReply(i)) {
+    }
+    for (seqs[0..n]) |seq| {
+        if (waitForPingReply(seq)) {
             received += 1;
-            log.info("ping {f}: seq={} received", .{ req.dst, i });
+            log.info("ping {f}: seq={} received", .{ req.dst, seq });
         } else {
-            log.info("ping {f}: seq={} timed out", .{ req.dst, i });
+            log.info("ping {f}: seq={} timed out", .{ req.dst, seq });
         }
     }
 
