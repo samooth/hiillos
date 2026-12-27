@@ -78,7 +78,8 @@ var gateway: abi.net.Ipv4 = abi.net.Ipv4.any;
 var dns_server: abi.net.Ipv4 = abi.net.Ipv4.any;
 var lease_secs: u32 = 0;
 var lease_acquired_ns: u128 = 0;
-var dhcp_renew_attempt_ns: u128 = 0;
+var dhcp_server_ip: abi.net.Ipv4 = abi.net.Ipv4.any;
+var dhcp_lease_sm: abi.net.dhcp.LeaseMachine = .{};
 var leased: bool = false;
 
 //
@@ -568,9 +569,11 @@ fn dhcpAcquire() bool {
             offer.server_id orelse
             abi.net.Ipv4.any;
         dns_server = ack.dns orelse gateway;
+        dhcp_server_ip = ack.server_id orelse offer.server_id orelse abi.net.Ipv4.any;
         lease_secs = ack.lease_time orelse 0;
         lease_acquired_ns = nowNanos();
         leased = true;
+        dhcp_lease_sm.onBound(lease_acquired_ns, lease_secs);
         log.info("DHCP lease: ip={f} mask={f} gateway={f} dns={f} lease={}s", .{
             local_ip,
             subnet_mask,
@@ -2031,18 +2034,25 @@ fn tcpTimerMain() void {
         }
         tcp_lock.unlock();
 
-        // DHCP lease renew/rebind/expire (best-effort)
+        // DHCP lease renew/rebind/expire (state machine, best-effort reacquire)
         if (leased and lease_secs != 0) {
-            const action = abi.net.dhcp.nextLeaseAction(lease_acquired_ns, lease_secs, now0);
-            if (action != .none and now0 -% dhcp_renew_attempt_ns > 30 * std.time.ns_per_s) {
-                dhcp_renew_attempt_ns = now0;
-                log.info("dhcp: lease action {s}", .{@tagName(action)});
-                if (action == .expire) {
+            const action = dhcp_lease_sm.tick(now0, 30 * std.time.ns_per_s);
+            switch (action) {
+                .none => {},
+                .renew, .rebind => {
+                    log.info("dhcp: lease action {s}", .{@tagName(action)});
+                    if (!dhcpAcquire()) {
+                        log.warn("dhcp: reacquire failed during {s}", .{@tagName(action)});
+                    }
+                },
+                .restart_discover => {
+                    log.warn("dhcp: lease expired, restarting discover", .{});
                     leased = false;
                     ready = false;
-                } else {
-                    _ = dhcpAcquire();
-                }
+                    if (!dhcpAcquire()) {
+                        log.warn("dhcp: discover after expiry failed", .{});
+                    }
+                },
             }
         }
 
