@@ -1015,13 +1015,7 @@ const TcpOutgoing = struct {
     window: u16 = 0,
 };
 
-const TcpOooSlot = struct {
-    valid: bool = false,
-    seq: u32 = 0,
-    len: u16 = 0,
-    fin: bool = false,
-    data: [abi.net_tcp.default_mss]u8 = @splat(0),
-};
+const TcpOooSlot = abi.net_tcp.OooSlot;
 
 const PendingSeg = struct {
     valid: bool = false,
@@ -1060,8 +1054,8 @@ const TcpSocket = struct {
     peer_mss: u16 = @intCast(abi.net_tcp.default_mss),
     snd_wnd: u16 = 0,
 
-    // Bounded out-of-order buffer (small fixed slots).
-    ooo_slots: [4]TcpOooSlot = @splat(.{}),
+    // Bounded out-of-order buffer (fixed slots).
+    ooo_slots: [8]TcpOooSlot = @splat(.{}),
 
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
@@ -1691,28 +1685,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                                     sock.recv_eof = true;
                                 }
                             } else {
-                                var exists = false;
-                                var free: ?*TcpOooSlot = null;
-                                for (&sock.ooo_slots) |*slot| {
-                                    if (slot.valid) {
-                                        if (slot.seq == trim.seq) {
-                                            exists = true;
-                                            break;
-                                        }
-                                    } else if (free == null) {
-                                        free = slot;
-                                    }
-                                }
-                                if (!exists) {
-                                    if (free) |free_slot| {
-                                        free_slot.* = .{};
-                                        free_slot.valid = true;
-                                        free_slot.seq = trim.seq;
-                                        free_slot.len = @intCast(@min(trim.len, free_slot.data.len));
-                                        free_slot.fin = trim.fin and free_slot.len == trim.len;
-                                        @memcpy(free_slot.data[0..free_slot.len], seg.payload[trim.off..][0..free_slot.len]);
-                                    }
-                                }
+                                _ = abi.net_tcp.storeOoo(&sock.ooo_slots, trim.seq, seg.payload[trim.off..][0..trim.len], trim.fin);
                             }
                         }
                     }

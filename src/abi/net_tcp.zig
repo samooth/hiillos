@@ -234,6 +234,40 @@ pub const TrimmedOoo = struct {
     fin: bool,
 };
 
+pub const OooSlot = struct {
+    valid: bool = false,
+    seq: u32 = 0,
+    len: u16 = 0,
+    fin: bool = false,
+    data: [default_mss]u8 = @splat(0),
+};
+
+pub fn storeOoo(slots: []OooSlot, seq: u32, payload: []const u8, fin: bool) bool {
+    var free: ?*OooSlot = null;
+    for (slots) |*slot| {
+        if (slot.valid) {
+            if (slot.seq == seq) return true; // duplicate
+        } else if (free == null) {
+            free = slot;
+        }
+    }
+    const s = free orelse return false;
+    s.* = .{};
+    s.valid = true;
+    s.seq = seq;
+    s.len = @intCast(@min(payload.len, s.data.len));
+    s.fin = fin and s.len == payload.len;
+    @memcpy(s.data[0..s.len], payload[0..s.len]);
+    return true;
+}
+
+pub fn takeOooInOrder(slots: []OooSlot, rcv_nxt: u32) ?*OooSlot {
+    for (slots) |*slot| {
+        if (slot.valid and slot.seq == rcv_nxt) return slot;
+    }
+    return null;
+}
+
 pub fn trimOoo(seq: u32, payload_len: usize, fin: bool, rcv_nxt: u32, window: u32) ?TrimmedOoo {
     if (window == 0) return null;
     // no overlap with window [rcv_nxt, rcv_nxt+window)
@@ -916,6 +950,28 @@ test "congestion: slow start then avoidance and loss" {
     try std.testing.expect(c.ssthresh >= 2000);
     try std.testing.expect(c.cwnd <= before);
     try std.testing.expect(c.cwnd >= 1000);
+}
+
+test "ooo store: bounded 8-slot saturation and in-order take" {
+    var slots: [8]OooSlot = @splat(.{});
+    var seq: u32 = 100;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        try std.testing.expect(storeOoo(&slots, seq, "x", false));
+        seq +%= 1;
+    }
+    // saturated
+    try std.testing.expect(!storeOoo(&slots, 200, "y", false));
+    // duplicate ok
+    try std.testing.expect(storeOoo(&slots, 100, "x", false));
+    // in-order take
+    const s0 = takeOooInOrder(&slots, 100).?;
+    try std.testing.expectEqual(@as(u16, 1), s0.len);
+    s0.valid = false;
+    try std.testing.expect(takeOooInOrder(&slots, 100) == null);
+    try std.testing.expect(takeOooInOrder(&slots, 101) != null);
+    // freed slot allows new store
+    try std.testing.expect(storeOoo(&slots, 200, "z", false));
 }
 
 test "ooo trim: future and overlap cases" {
