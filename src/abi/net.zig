@@ -718,6 +718,62 @@ pub const dhcp = struct {
 
 pub const dns = struct {
     pub const header_len = 12;
+
+    pub const PendingSlot = struct {
+        active: bool = false,
+        id: u16 = 0,
+        replied: bool = false,
+    };
+
+    pub const PendingTable = struct {
+        slots: [4]PendingSlot = @splat(.{}),
+        timeouts: u32 = 0,
+        saturations: u32 = 0,
+
+        pub fn reserve(self: *PendingTable, id: u16) bool {
+            var free: ?*PendingSlot = null;
+            for (&self.slots) |*s| {
+                if (s.active and s.id == id) {
+                    s.replied = false;
+                    return true;
+                }
+                if (!s.active and free == null) free = s;
+            }
+            const s = free orelse {
+                self.saturations += 1;
+                return false;
+            };
+            s.* = .{ .active = true, .id = id, .replied = false };
+            return true;
+        }
+
+        pub fn markReplied(self: *PendingTable, id: u16) bool {
+            for (&self.slots) |*s| {
+                if (s.active and s.id == id) {
+                    s.replied = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn takeReply(self: *PendingTable, id: u16) bool {
+            for (&self.slots) |*s| {
+                if (s.active and s.id == id and s.replied) {
+                    s.replied = false;
+                    s.active = false;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn clear(self: *PendingTable, id: u16) void {
+            for (&self.slots) |*s| {
+                if (s.active and s.id == id) s.* = .{};
+            }
+        }
+    };
     pub const max_name_len = 128;
     pub const max_message_len = 512;
 
@@ -1350,6 +1406,27 @@ test "arp pending table: per-ip dedupe and multi-ip" {
     try std.testing.expect(!t.shouldSend(b, 170, 50));
     t.clear(a);
     try std.testing.expect(t.shouldSend(a, 171, 50)); // cleared
+}
+
+test "dns pending table: reserve/reply/saturation" {
+    var t = dns.PendingTable{};
+    try std.testing.expect(t.reserve(1));
+    try std.testing.expect(t.reserve(2));
+    try std.testing.expect(t.reserve(3));
+    try std.testing.expect(t.reserve(4));
+    // saturation
+    try std.testing.expect(!t.reserve(5));
+    try std.testing.expectEqual(@as(u32, 1), t.saturations);
+    // duplicate reserve same id is ok
+    try std.testing.expect(t.reserve(2));
+    // reply flow
+    try std.testing.expect(t.markReplied(2));
+    try std.testing.expect(t.takeReply(2));
+    try std.testing.expect(!t.takeReply(2));
+    // slot was freed, can reserve new
+    try std.testing.expect(t.reserve(5));
+    t.clear(1);
+    try std.testing.expect(!t.markReplied(1));
 }
 
 test "arp pending table: bounded slots reuse oldest" {
