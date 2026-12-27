@@ -6,17 +6,23 @@ parsers (Ethernet, ARP, IPv4, ICMP, UDP, DHCP, DNS, TCP) with host unit tests,
 `src/userspace/netd/` is the protocol stack. It acquires an IPv4 lease via
 DHCP (falling back to static 10.0.2.15/24 if no server answers), resolves
 names through DNS with a TTL cache, and serves `ping`, `resolve`,
-`netinfo` and TCP `connect` over IPC. TCP sockets are per-connection IPC
+`netinfo` and TCP `connect`/`listen` over IPC. TCP sockets are per-connection IPC
 endpoints (a `caps.Sender` returned by `netd`) speaking `SocketProtocol`
 (send/recv/close) with inline data chunks. VFS handles `tcp://host:port`
 by resolving the target through `netd` and returning the connected socket.
 `coreutils http` performs an HTTP/1.0 GET over `tcp://` (verified in QEMU
 against a host HTTP server on 10.0.2.2). M6 adds parser fuzzing, bounds
 hardening and the QEMU `net-test` integration. M7 adds TCP server listen/accept
-(`NetdProtocol.Listen` + `ListenerProtocol`), non-blocking accept, stale
-SYN-RCVD reap (10s timeout, duplicate-SYN SYN-ACK retransmit), fixed listener/
-backlog limits, and a QEMU hostfwd echo test (`tcp_echo`, 200ms boot hook);
-full socket zero-copy remains the Phase 2 follow-up.
+(`NetdProtocol.Listen` + `ListenerProtocol`), non-blocking accept (`.retry`),
+fixed listener/backlog limits, a pure TCP transition model (`src/abi/net_tcp.zig`)
+driving SYN-RCVD and synchronized-state decisions (in-window RST validation,
+FIN only consumed when payload is fully accepted), single `tcp_lock` ownership
+(no send/routeMac/sleep under lock), SYN-ACK retransmit + stale SYN-RCVD reap
+via a timer thread (10s timeout), and a dedicated net-test image/initfs.
+`zig build net-test` covers DHCP/ping/DNS/HTTP/HTTPS, guest connect to a closed
+host port (`ConnectionRefused`), inbound TCP echo over hostfwd (5 connections,
+including 1024-byte payload and FIN-only connection), and a hostfwd probe to a
+closed guest port (RST). Full socket zero-copy remains the Phase 2 follow-up.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol

@@ -783,17 +783,26 @@ fn resolveHostIp(host: []const u8) abi.sys.Error!abi.net.Ipv4 {
 
 const max_tcp_sockets = 8;
 const tcp_rx_buf_len = 4096;
+const TcpState = abi.net_tcp.State;
 
-const TcpState = enum(u8) {
-    closed,
-    listen,
-    syn_sent,
-    syn_received,
-    established,
-    close_wait,
-    fin_wait_1,
-    fin_wait_2,
-    last_ack,
+/// All TCP sockets, listeners and their fields are protected by `tcp_lock`.
+///
+/// Locking rules:
+/// - `tcp_lock` is the only lock protecting TCP state; never acquire it while
+///   holding another netd lock.
+/// - Do not call routeMac/sendIpv4 or sleep while holding `tcp_lock`. Capture
+///   or build outgoing packets under the lock and send them after unlocking.
+/// - Functions suffixed `Locked` require `tcp_lock` to be held.
+var tcp_lock: abi.thread.Mutex = .{};
+
+const TcpOutgoing = struct {
+    remote_ip: abi.net.Ipv4,
+    local_port: u16,
+    remote_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: abi.net.tcp.Flags = .{},
+    window: u16 = 0,
 };
 
 const TcpSocket = struct {
@@ -811,9 +820,10 @@ const TcpSocket = struct {
     recv_eof: bool = false,
     recv_rst: bool = false,
     state_since_ns: u128 = 0,
-    lock: abi.thread.Mutex = .{},
+    last_syn_ack_ns: u128 = 0,
+    syn_ack_retries: u8 = 0,
 
-    fn reset(self: *TcpSocket) void {
+    fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
         self.state = .closed;
         self.local_port = 0;
@@ -827,6 +837,8 @@ const TcpSocket = struct {
         self.recv_eof = false;
         self.recv_rst = false;
         self.state_since_ns = 0;
+        self.last_syn_ack_ns = 0;
+        self.syn_ack_retries = 0;
     }
 
     fn recvPush(self: *TcpSocket, data: []const u8) void {
@@ -850,13 +862,13 @@ const TcpSocket = struct {
 };
 
 var tcp_sockets: [max_tcp_sockets]TcpSocket = @splat(.{});
-var tcp_lock: abi.thread.Mutex = .{};
 var next_ephemeral_port: u16 = 49152;
 
-fn tcpAllocSocket(remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
-    tcp_lock.lock();
-    defer tcp_lock.unlock();
+fn tcpWindowLocked(sock: *const TcpSocket) u16 {
+    return @intCast(@min(sock.recv_buf.len - sock.recv_count, @as(usize, 65535)));
+}
 
+fn tcpAllocSocketLocked(remote_ip: abi.net.Ipv4, remote_port: u16, iss: u32) ?*TcpSocket {
     var attempts: usize = 0;
     while (attempts < 16384) : (attempts += 1) {
         const port = next_ephemeral_port;
@@ -874,14 +886,13 @@ fn tcpAllocSocket(remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
 
         for (&tcp_sockets) |*s| {
             if (!s.in_use) {
-                s.reset();
+                s.resetFields();
                 s.in_use = true;
                 s.local_port = port;
                 s.remote_ip = remote_ip;
                 s.remote_port = remote_port;
-                // simple ISS from timestamp
-                s.snd_nxt = @truncate(nowNanos());
-                s.snd_una = s.snd_nxt;
+                s.snd_nxt = iss;
+                s.snd_una = iss;
                 return s;
             }
         }
@@ -890,9 +901,14 @@ fn tcpAllocSocket(remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
     return null;
 }
 
-fn tcpLookup(local_port: u16, remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
+fn tcpAllocSocket(remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
+    const iss: u32 = @truncate(nowNanos());
     tcp_lock.lock();
     defer tcp_lock.unlock();
+    return tcpAllocSocketLocked(remote_ip, remote_port, iss);
+}
+
+fn tcpLookupLocked(local_port: u16, remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
     for (&tcp_sockets) |*s| {
         if (s.in_use and s.local_port == local_port and s.remote_port == remote_port and ipEqual(s.remote_ip, remote_ip)) {
             return s;
@@ -904,7 +920,7 @@ fn tcpLookup(local_port: u16, remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSo
 fn tcpRelease(sock: *TcpSocket) void {
     tcp_lock.lock();
     defer tcp_lock.unlock();
-    if (sock.in_use) sock.reset();
+    if (sock.in_use) sock.resetFields();
 }
 
 const max_tcp_listeners = 4;
@@ -917,9 +933,8 @@ const TcpListener = struct {
     accept_queue: [tcp_accept_backlog]?*TcpSocket = @splat(null),
     accept_head: usize = 0,
     accept_count: usize = 0,
-    lock: abi.thread.Mutex = .{},
 
-    fn reset(self: *TcpListener) void {
+    fn resetLocked(self: *TcpListener) void {
         self.in_use = false;
         self.port = 0;
         self.closed = false;
@@ -928,19 +943,15 @@ const TcpListener = struct {
         self.accept_count = 0;
     }
 
-    fn push(self: *TcpListener, sock: *TcpSocket) bool {
-        self.lock.lock();
-        defer self.lock.unlock();
-        if (self.closed or self.accept_count >= self.accept_queue.len) return false;
+    fn pushLocked(self: *TcpListener, sock: *TcpSocket) bool {
+        if (self.closed or !self.in_use or self.accept_count >= self.accept_queue.len) return false;
         const idx = (self.accept_head + self.accept_count) % self.accept_queue.len;
         self.accept_queue[idx] = sock;
         self.accept_count += 1;
         return true;
     }
 
-    fn pop(self: *TcpListener) ?*TcpSocket {
-        self.lock.lock();
-        defer self.lock.unlock();
+    fn popLocked(self: *TcpListener) ?*TcpSocket {
         if (self.accept_count == 0) return null;
         const sock = self.accept_queue[self.accept_head];
         self.accept_queue[self.accept_head] = null;
@@ -952,9 +963,7 @@ const TcpListener = struct {
 
 var tcp_listeners: [max_tcp_listeners]TcpListener = @splat(.{});
 
-fn tcpListenerLookup(port: u16) ?*TcpListener {
-    tcp_lock.lock();
-    defer tcp_lock.unlock();
+fn tcpListenerLookupLocked(port: u16) ?*TcpListener {
     for (&tcp_listeners) |*l| {
         if (l.in_use and l.port == port) return l;
     }
@@ -972,7 +981,7 @@ fn tcpListenAlloc(port: u16) ?*TcpListener {
     }
     for (&tcp_listeners) |*l| {
         if (!l.in_use) {
-            l.reset();
+            l.resetLocked();
             l.in_use = true;
             l.port = port;
             return l;
@@ -982,108 +991,187 @@ fn tcpListenAlloc(port: u16) ?*TcpListener {
 }
 
 fn tcpListenerRelease(listener: *TcpListener) void {
+    var drained: [tcp_accept_backlog]TcpOutgoing = undefined;
+    var drained_n: usize = 0;
+
     tcp_lock.lock();
+    if (!listener.in_use) {
+        tcp_lock.unlock();
+        return;
+    }
     const port = listener.port;
-    const was_in_use = listener.in_use;
-    if (was_in_use) listener.in_use = false;
-    tcp_lock.unlock();
-    if (!was_in_use) return;
-
-    listener.lock.lock();
     listener.closed = true;
-    listener.lock.unlock();
+    listener.in_use = false;
 
-    while (listener.pop()) |sock| {
-        tcpCloseBlocking(sock);
-        tcpRelease(sock);
-    }
-
-    for (&tcp_sockets) |*s| {
-        s.lock.lock();
-        const match = s.in_use and s.local_port == port and s.state == .syn_received;
-        if (match) s.reset();
-        s.lock.unlock();
-    }
-
-    listener.lock.lock();
-    listener.reset();
-    listener.lock.unlock();
-}
-
-fn tcpReapStaleSynReceived() void {
-    const now = nowNanos();
-    const timeout_ns: u128 = 10 * std.time.ns_per_s;
-    for (&tcp_sockets) |*s| {
-        s.lock.lock();
-        if (s.in_use and s.state == .syn_received and s.state_since_ns != 0 and now -% s.state_since_ns > timeout_ns) {
-            log.info("tcp reap stale syn_received {f}:{} -> local {}", .{ s.remote_ip, s.remote_port, s.local_port });
-            s.reset();
+    // Queued connections were accepted by the handshake but never handed to an
+    // application thread. Abort them with RST once the lock is released.
+    while (listener.popLocked()) |sock| {
+        if (drained_n < drained.len) {
+            drained[drained_n] = .{
+                .remote_ip = sock.remote_ip,
+                .local_port = sock.local_port,
+                .remote_port = sock.remote_port,
+                .seq = sock.snd_nxt,
+                .ack = sock.rcv_nxt,
+                .flags = .{ .rst = true, .ack = true },
+                .window = 0,
+            };
+            drained_n += 1;
         }
-        s.lock.unlock();
+        sock.resetFields();
     }
-}
 
-fn tcpAllocPassiveSocket(listener: *TcpListener, remote_ip: abi.net.Ipv4, remote_port: u16) ?*TcpSocket {
-    tcpReapStaleSynReceived();
-    tcp_lock.lock();
-    defer tcp_lock.unlock();
-    // do not create duplicate SYN_RCVD/established slot for same 4-tuple
+    // Half-open passive sockets are not owned by any socket thread.
     for (&tcp_sockets) |*s| {
-        if (s.in_use and s.local_port == listener.port and s.remote_port == remote_port and ipEqual(s.remote_ip, remote_ip)) {
-            return s;
+        if (s.in_use and s.local_port == port and s.state == .syn_received) {
+            s.resetFields();
         }
     }
+
+    listener.resetLocked();
+    tcp_lock.unlock();
+
+    for (drained[0..drained_n]) |reply| sendTcpOutgoing(reply);
+}
+
+fn tcpReapStaleSynReceivedLocked(now: u128) usize {
+    var reaped: usize = 0;
+    for (&tcp_sockets) |*s| {
+        if (s.in_use and s.state == .syn_received and
+            abi.net_tcp.isStale(now, s.state_since_ns, abi.net_tcp.syn_received_timeout_ns))
+        {
+            s.resetFields();
+            reaped += 1;
+        }
+    }
+    return reaped;
+}
+
+fn tcpAllocPassiveSocketLocked(
+    listener_port: u16,
+    remote_ip: abi.net.Ipv4,
+    remote_port: u16,
+    syn_seq: u32,
+    now: u128,
+) ?*TcpSocket {
+    _ = tcpReapStaleSynReceivedLocked(now);
+
     for (&tcp_sockets) |*s| {
         if (!s.in_use) {
-            s.reset();
+            s.resetFields();
             s.in_use = true;
             s.state = .syn_received;
-            s.local_port = listener.port;
+            s.local_port = listener_port;
             s.remote_ip = remote_ip;
             s.remote_port = remote_port;
-            s.snd_nxt = @truncate(nowNanos());
-            s.snd_una = s.snd_nxt;
-            s.state_since_ns = nowNanos();
+            const iss: u32 = @truncate(now);
+            s.snd_una = iss;
+            s.snd_nxt = iss +% 1;
+            s.rcv_nxt = syn_seq +% 1;
+            s.state_since_ns = now;
+            s.last_syn_ack_ns = now;
+            s.syn_ack_retries = 0;
             return s;
         }
     }
     return null;
 }
 
-fn sendTcpSegment(sock: *TcpSocket, flags: abi.net.tcp.Flags, payload: []const u8) void {
-    const dst_mac = routeMac(sock.remote_ip) orelse return;
+fn sendTcpPacketMac(
+    dst_mac: abi.net.Mac,
+    remote_ip: abi.net.Ipv4,
+    local_port: u16,
+    remote_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: abi.net.tcp.Flags,
+    window: u16,
+    payload: []const u8,
+) void {
     var buf: [abi.net.max_frame]u8 = undefined;
     const total = abi.net.tcp.min_header_len + payload.len;
     if (total > buf.len) return;
-
-    const seq = sock.snd_nxt;
-    const ack = sock.rcv_nxt;
-    _ = abi.net.tcp.write(buf[0..total], .{
-        .src_port = sock.local_port,
-        .dst_port = sock.remote_port,
-        .seq = seq,
-        .ack = ack,
-        .flags = flags,
-        .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-    }, payload);
-    abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-    sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-}
-
-fn sendTcpReset(remote_ip: abi.net.Ipv4, remote_port: u16, local_port: u16, seq: u32, ack: u32, ack_flag: bool) void {
-    const dst_mac = routeMac(remote_ip) orelse return;
-    var buf: [abi.net.max_frame]u8 = undefined;
-    const total = abi.net.tcp.min_header_len;
     _ = abi.net.tcp.write(buf[0..total], .{
         .src_port = local_port,
         .dst_port = remote_port,
         .seq = seq,
         .ack = ack,
-        .flags = .{ .rst = true, .ack = ack_flag },
-        .window = 0,
-    }, &.{});
+        .flags = flags,
+        .window = window,
+    }, payload);
     abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip);
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
+}
+
+fn sendTcpPacket(
+    remote_ip: abi.net.Ipv4,
+    local_port: u16,
+    remote_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: abi.net.tcp.Flags,
+    window: u16,
+    payload: []const u8,
+) void {
+    const dst_mac = routeMac(remote_ip) orelse return;
+    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, flags, window, payload);
+}
+
+fn sendTcpOutgoing(reply: TcpOutgoing) void {
+    sendTcpPacket(
+        reply.remote_ip,
+        reply.local_port,
+        reply.remote_port,
+        reply.seq,
+        reply.ack,
+        reply.flags,
+        reply.window,
+        &.{},
+    );
+}
+
+fn tcpAckReplyLocked(sock: *const TcpSocket) TcpOutgoing {
+    return .{
+        .remote_ip = sock.remote_ip,
+        .local_port = sock.local_port,
+        .remote_port = sock.remote_port,
+        .seq = sock.snd_nxt,
+        .ack = sock.rcv_nxt,
+        .flags = .{ .ack = true },
+        .window = tcpWindowLocked(sock),
+    };
+}
+
+fn tcpSynAckReplyLocked(sock: *const TcpSocket) TcpOutgoing {
+    return .{
+        .remote_ip = sock.remote_ip,
+        .local_port = sock.local_port,
+        .remote_port = sock.remote_port,
+        .seq = sock.snd_una,
+        .ack = sock.rcv_nxt,
+        .flags = .{ .syn = true, .ack = true },
+        .window = tcpWindowLocked(sock),
+    };
+}
+
+fn sendTcpReset(
+    remote_ip: abi.net.Ipv4,
+    remote_port: u16,
+    local_port: u16,
+    seq: u32,
+    ack: u32,
+    ack_flag: bool,
+) void {
+    sendTcpPacket(
+        remote_ip,
+        local_port,
+        remote_port,
+        seq,
+        ack,
+        .{ .rst = true, .ack = ack_flag },
+        0,
+        &.{},
+    );
 }
 
 fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) void {
@@ -1091,330 +1179,218 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
     const seg = abi.net.tcp.parse(payload) catch return;
     if (!abi.net.tcp.verifyChecksum(payload, src_ip, dst_ip)) return;
 
-    const sock = tcpLookup(seg.header.dst_port, src_ip, seg.header.src_port) orelse {
-        if (abi.net_tcp.isValidSyn(seg.header.flags)) {
-            if (tcpListenerLookup(seg.header.dst_port)) |listener| {
-                if (tcpAllocPassiveSocket(listener, src_ip, seg.header.src_port)) |passive| {
-                    passive.lock.lock();
-                    passive.rcv_nxt = seg.header.seq +% 1;
-                    passive.state = .syn_received;
-                    passive.state_since_ns = nowNanos();
-                    const syn_ack_seq = passive.snd_nxt;
-                    const ack_n = passive.rcv_nxt;
-                    const local_port = passive.local_port;
-                    const remote_port = passive.remote_port;
-                    passive.snd_nxt +%= 1; // SYN consumes one seq
-                    passive.lock.unlock();
-
-                    // send SYN-ACK
-                    const dst_mac = routeMac(src_ip) orelse {
-                        tcpRelease(passive);
-                        return;
-                    };
-                    var buf: [abi.net.max_frame]u8 = undefined;
-                    const total = abi.net.tcp.min_header_len;
-                    _ = abi.net.tcp.write(buf[0..total], .{
-                        .src_port = local_port,
-                        .dst_port = remote_port,
-                        .seq = syn_ack_seq,
-                        .ack = ack_n,
-                        .flags = .{ .syn = true, .ack = true },
-                        .window = @intCast(@min(passive.recv_buf.len, 65535)),
-                    }, &.{});
-                    abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, src_ip);
-                    sendIpv4(dst_mac, src_ip, .tcp, buf[0..total]);
-                    return;
-                }
-            }
-        }
-        if (!seg.header.flags.rst) {
-            const ack_val = seg.header.seq +% @as(u32, @intCast(seg.payload.len)) +%
-                @intFromBool(seg.header.flags.syn) +% @intFromBool(seg.header.flags.fin);
-            if (seg.header.flags.ack) {
-                sendTcpReset(src_ip, seg.header.src_port, seg.header.dst_port, seg.header.ack, 0, false);
-            } else {
-                sendTcpReset(src_ip, seg.header.src_port, seg.header.dst_port, 0, ack_val, true);
-            }
-        }
-        return;
-    };
-
-    sock.lock.lock();
-    var sock_locked = true;
-    defer if (sock_locked) sock.lock.unlock();
-
     const flags = seg.header.flags;
+    const now: u128 = if (abi.net_tcp.isValidSyn(flags)) nowNanos() else 0;
 
-    switch (sock.state) {
-        .syn_sent => {
-            if (flags.ack) {
-                if (seg.header.ack != sock.snd_nxt) {
-                    if (!flags.rst) {
-                        sendTcpReset(src_ip, seg.header.src_port, seg.header.dst_port, seg.header.ack, 0, false);
+    var reply: ?TcpOutgoing = null;
+    tcp_lock.lock();
+
+    if (tcpLookupLocked(seg.header.dst_port, src_ip, seg.header.src_port)) |sock| {
+        switch (sock.state) {
+            .syn_sent => {
+                if (flags.rst) {
+                    if (!flags.ack or abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
+                        sock.recv_rst = true;
+                        sock.state = .closed;
                     }
-                    return;
+                } else if (flags.ack and !abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
+                    reply = .{
+                        .remote_ip = src_ip,
+                        .local_port = seg.header.dst_port,
+                        .remote_port = seg.header.src_port,
+                        .seq = seg.header.ack,
+                        .ack = 0,
+                        .flags = .{ .rst = true },
+                        .window = 0,
+                    };
+                } else if (flags.syn and flags.ack) {
+                    sock.rcv_nxt = seg.header.seq +% 1;
+                    sock.snd_una = seg.header.ack;
+                    sock.state = .established;
+                    reply = tcpAckReplyLocked(sock);
+                } else if (flags.syn and !flags.ack) {
+                    // Simultaneous open (rare). Treat as SYN-ACK-less SYN: record peer
+                    // ISN and move to syn_received-like behavior by sending SYN-ACK.
+                    // Minimal stack: accept by replying SYN-ACK and waiting for ACK.
+                    sock.rcv_nxt = seg.header.seq +% 1;
+                    sock.state = .syn_received;
+                    sock.state_since_ns = nowNanos();
+                    sock.last_syn_ack_ns = sock.state_since_ns;
+                    sock.syn_ack_retries = 0;
+                    reply = tcpSynAckReplyLocked(sock);
                 }
-            }
-            if (flags.rst) {
-                if (flags.ack) {
+            },
+            .syn_received => {
+                const space = sock.recv_buf.len - sock.recv_count;
+                const action = abi.net_tcp.onPassiveSegment(
+                    flags,
+                    seg.header.seq,
+                    seg.header.ack,
+                    sock.snd_nxt,
+                    sock.rcv_nxt,
+                    seg.payload.len,
+                    space,
+                );
+
+                if (action.reset) {
+                    // No application thread owns a SYN_RECEIVED socket.
+                    sock.resetFields();
+                } else if (action.send_syn_ack) {
+                    sock.last_syn_ack_ns = now;
+                    sock.syn_ack_retries = 0;
+                    reply = tcpSynAckReplyLocked(sock);
+                } else if (action.accept) {
+                    const listener_opt = tcpListenerLookupLocked(sock.local_port);
+                    var rejected = true;
+                    if (listener_opt) |listener| {
+                        if (listener.pushLocked(sock)) rejected = false;
+                    }
+
+                    if (rejected) {
+                        // Listener closed or backlog full: reset the connection.
+                        reply = .{
+                            .remote_ip = sock.remote_ip,
+                            .local_port = sock.local_port,
+                            .remote_port = sock.remote_port,
+                            .seq = seg.header.ack,
+                            .ack = 0,
+                            .flags = .{ .rst = true },
+                            .window = 0,
+                        };
+                        sock.resetFields();
+                    } else {
+                        sock.snd_una = seg.header.ack;
+                        sock.state = action.next;
+                        if (action.accept_data) {
+                            sock.recvPush(seg.payload[0..action.data_len]);
+                            sock.rcv_nxt +%= @intCast(action.data_len);
+                        }
+                        if (action.accept_fin) {
+                            sock.rcv_nxt +%= 1;
+                            sock.recv_eof = true;
+                        }
+                        if (action.send_ack) reply = tcpAckReplyLocked(sock);
+                    }
+                }
+            },
+            .established, .fin_wait_1, .fin_wait_2, .close_wait, .last_ack => {
+                const space = sock.recv_buf.len - sock.recv_count;
+                const action = abi.net_tcp.onSynchronizedSegment(
+                    sock.state,
+                    flags,
+                    seg.header.seq,
+                    seg.header.ack,
+                    sock.snd_una,
+                    sock.snd_nxt,
+                    sock.rcv_nxt,
+                    seg.payload.len,
+                    space,
+                );
+
+                if (action.reset) {
                     sock.recv_rst = true;
                     sock.state = .closed;
-                }
-                return;
-            }
-            if (flags.syn) {
-                sock.rcv_nxt = seg.header.seq +% 1;
-                if (flags.ack) sock.snd_una = seg.header.ack;
-                sock.state = .established;
-                // ACK the SYN
-                var buf: [abi.net.max_frame]u8 = undefined;
-                const total = abi.net.tcp.min_header_len;
-                _ = abi.net.tcp.write(buf[0..total], .{
-                    .src_port = sock.local_port,
-                    .dst_port = sock.remote_port,
-                    .seq = sock.snd_nxt,
-                    .ack = sock.rcv_nxt,
-                    .flags = .{ .ack = true },
-                    .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-                }, &.{});
-                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                if (routeMac(sock.remote_ip)) |dst_mac| {
-                    sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-                }
-            }
-        },
-        .syn_received => {
-            const action = abi.net_tcp.onPassiveSegment(
-                flags,
-                seg.header.seq,
-                seg.header.ack,
-                sock.snd_nxt,
-                sock.rcv_nxt,
-                seg.payload.len,
-            );
-
-            if (action.reset) {
-                sock.recv_rst = true;
-                sock.state = .closed;
-                return;
-            }
-
-            if (action.send_syn_ack) {
-                const dst_mac = routeMac(sock.remote_ip) orelse return;
-                var buf: [abi.net.max_frame]u8 = undefined;
-                const total = abi.net.tcp.min_header_len;
-                _ = abi.net.tcp.write(buf[0..total], .{
-                    .src_port = sock.local_port,
-                    .dst_port = sock.remote_port,
-                    .seq = sock.snd_una,
-                    .ack = sock.rcv_nxt,
-                    .flags = .{ .syn = true, .ack = true },
-                    .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-                }, &.{});
-                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-                return;
-            }
-
-            if (action.accept) {
-                sock.snd_una = seg.header.ack;
-                sock.state = .established;
-
-                if (tcpListenerLookup(sock.local_port)) |listener| {
-                    if (!listener.push(sock)) {
-                        const dst_mac = routeMac(sock.remote_ip);
-                        const local_port = sock.local_port;
-                        const remote_port = sock.remote_port;
-                        const remote_ip_ = sock.remote_ip;
-                        const rst_seq = seg.header.ack;
-                        sock.reset();
-                        sock_locked = false;
-                        sock.lock.unlock();
-                        tcp_lock.lock();
-                        sock.in_use = false;
-                        tcp_lock.unlock();
-                        if (dst_mac) |m| {
-                            var buf: [abi.net.max_frame]u8 = undefined;
-                            const total = abi.net.tcp.min_header_len;
-                            _ = abi.net.tcp.write(buf[0..total], .{
-                                .src_port = local_port,
-                                .dst_port = remote_port,
-                                .seq = rst_seq,
-                                .ack = 0,
-                                .flags = .{ .rst = true },
-                                .window = 0,
-                            }, &.{});
-                            abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip_);
-                            sendIpv4(m, remote_ip_, .tcp, buf[0..total]);
-                        }
-                        return;
-                    }
-                }
-
-                var need_ack = false;
-
-                if (action.accept_data and seg.header.seq == sock.rcv_nxt) {
-                    const space = sock.recv_buf.len - sock.recv_count;
-                    const take = @min(space, @as(usize, action.data_len));
-                    if (take > 0) {
-                        sock.recvPush(seg.payload[0..take]);
-                        sock.rcv_nxt +%= @intCast(take);
-                        need_ack = true;
-                    } else {
-                        need_ack = true;
-                    }
-                }
-
-                if (flags.fin and seg.header.seq +% @as(u32, @intCast(seg.payload.len)) == sock.rcv_nxt) {
-                    sock.rcv_nxt +%= 1;
-                    sock.recv_eof = true;
-                    sock.state = .close_wait;
-                    need_ack = true;
-                }
-
-                if (need_ack or action.send_ack) {
-                    const dst_mac = routeMac(sock.remote_ip) orelse return;
-                    var buf: [abi.net.max_frame]u8 = undefined;
-                    const total = abi.net.tcp.min_header_len;
-                    _ = abi.net.tcp.write(buf[0..total], .{
-                        .src_port = sock.local_port,
-                        .dst_port = sock.remote_port,
-                        .seq = sock.snd_nxt,
-                        .ack = sock.rcv_nxt,
-                        .flags = .{ .ack = true },
-                        .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-                    }, &.{});
-                    abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                    sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-                }
-                return;
-            }
-
-            return;
-        },
-        .established, .fin_wait_1, .fin_wait_2, .close_wait, .last_ack => {
-            if (flags.rst) {
-                sock.recv_rst = true;
-                sock.state = .closed;
-                return;
-            }
-
-            const acceptable = seg.header.seq == sock.rcv_nxt;
-            if (!acceptable) {
-                // out of order/duplicate: send ACK
-                var buf: [abi.net.max_frame]u8 = undefined;
-                const total = abi.net.tcp.min_header_len;
-                _ = abi.net.tcp.write(buf[0..total], .{
-                    .src_port = sock.local_port,
-                    .dst_port = sock.remote_port,
-                    .seq = sock.snd_nxt,
-                    .ack = sock.rcv_nxt,
-                    .flags = .{ .ack = true },
-                    .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-                }, &.{});
-                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                if (routeMac(sock.remote_ip)) |dst_mac| {
-                    sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-                }
-                return;
-            }
-
-            if (flags.ack) {
-                // accept ack if it advances snd_una and does not exceed snd_nxt
-                if (abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack))
-                {
-                    sock.snd_una = seg.header.ack;
-                }
-                if (sock.state == .fin_wait_1 and seg.header.ack == sock.snd_nxt) {
-                    sock.state = .fin_wait_2;
-                } else if (sock.state == .last_ack and seg.header.ack == sock.snd_nxt) {
-                    sock.state = .closed;
-                    return;
-                }
-            }
-
-            var need_ack = false;
-
-            if (seg.payload.len > 0) {
-                const space = sock.recv_buf.len - sock.recv_count;
-                const take = @min(space, seg.payload.len);
-                if (take > 0) {
-                    sock.recvPush(seg.payload[0..take]);
-                    sock.rcv_nxt +%= @intCast(take);
-                    need_ack = true;
                 } else {
-                    need_ack = true; // window full, re-ack
+                    if (action.accepted_ack) sock.snd_una = seg.header.ack;
+                    if (action.accept_data) {
+                        sock.recvPush(seg.payload[0..action.data_len]);
+                        sock.rcv_nxt +%= @intCast(action.data_len);
+                    }
+                    if (action.accept_fin) {
+                        sock.rcv_nxt +%= 1;
+                        sock.recv_eof = true;
+                    }
+                    sock.state = action.next;
+                    if (action.send_ack) reply = tcpAckReplyLocked(sock);
                 }
-            }
+            },
+            .closed, .listen => {},
+        }
+        tcp_lock.unlock();
 
-            if (flags.fin) {
-                sock.rcv_nxt +%= 1;
-                sock.recv_eof = true;
-                need_ack = true;
-                switch (sock.state) {
-                    .established => sock.state = .close_wait,
-                    .fin_wait_1 => {
-                        if (seg.header.ack == sock.snd_nxt) {
-                            sock.state = .closed;
-                        } else {
-                            // FIN received but our FIN not acked yet -> CLOSING simplified to close_wait-ish
-                            sock.state = .last_ack;
-                        }
-                    },
-                    .fin_wait_2 => sock.state = .closed,
-                    else => {},
-                }
-            }
-
-            if (need_ack) {
-                var buf: [abi.net.max_frame]u8 = undefined;
-                const total = abi.net.tcp.min_header_len;
-                _ = abi.net.tcp.write(buf[0..total], .{
-                    .src_port = sock.local_port,
-                    .dst_port = sock.remote_port,
-                    .seq = sock.snd_nxt,
-                    .ack = sock.rcv_nxt,
-                    .flags = .{ .ack = true },
-                    .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-                }, &.{});
-                abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-                if (routeMac(sock.remote_ip)) |dst_mac| {
-                    sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-                }
-            }
-        },
-        .listen, .closed => {},
+        if (reply) |r| sendTcpOutgoing(r);
+        return;
     }
+
+    // No matching socket: start a passive open if a listener owns the port.
+    if (abi.net_tcp.isValidSyn(flags)) {
+        if (tcpListenerLookupLocked(seg.header.dst_port)) |listener| {
+            if (tcpAllocPassiveSocketLocked(
+                listener.port,
+                src_ip,
+                seg.header.src_port,
+                seg.header.seq,
+                now,
+            )) |passive| {
+                reply = tcpSynAckReplyLocked(passive);
+                tcp_lock.unlock();
+                if (reply) |r| sendTcpOutgoing(r);
+                return;
+            } else {
+                log.warn("tcp syn for listener port {} but no free socket", .{seg.header.dst_port});
+            }
+        } else {
+            log.debug("tcp syn to closed port {} from {f}:{}", .{ seg.header.dst_port, src_ip, seg.header.src_port });
+        }
+    }
+
+    if (!flags.rst) {
+        const ack_val = seg.header.seq +% @as(u32, @intCast(seg.payload.len)) +%
+            @intFromBool(flags.syn) +% @intFromBool(flags.fin);
+        if (flags.ack) {
+            reply = .{
+                .remote_ip = src_ip,
+                .local_port = seg.header.dst_port,
+                .remote_port = seg.header.src_port,
+                .seq = seg.header.ack,
+                .ack = 0,
+                .flags = .{ .rst = true },
+                .window = 0,
+            };
+        } else {
+            reply = .{
+                .remote_ip = src_ip,
+                .local_port = seg.header.dst_port,
+                .remote_port = seg.header.src_port,
+                .seq = 0,
+                .ack = ack_val,
+                .flags = .{ .rst = true, .ack = true },
+                .window = 0,
+            };
+        }
+    }
+    tcp_lock.unlock();
+    if (reply) |r| sendTcpOutgoing(r);
 }
 
 fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
-    const dst_mac = routeMac(sock.remote_ip) orelse return error.NotFound;
+    const remote_ip = sock.remote_ip;
+    const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
-    // send SYN
+    var local_port: u16 = undefined;
+    var remote_port: u16 = undefined;
+    var seq: u32 = undefined;
+    var window: u16 = undefined;
     {
-        sock.lock.lock();
-        defer sock.lock.unlock();
+        tcp_lock.lock();
+        defer tcp_lock.unlock();
+        if (!sock.in_use) return error.NotConnected;
         sock.state = .syn_sent;
-        var buf: [abi.net.max_frame]u8 = undefined;
-        const total = abi.net.tcp.min_header_len;
-        _ = abi.net.tcp.write(buf[0..total], .{
-            .src_port = sock.local_port,
-            .dst_port = sock.remote_port,
-            .seq = sock.snd_nxt,
-            .ack = 0,
-            .flags = .{ .syn = true },
-            .window = @intCast(@min(sock.recv_buf.len, 65535)),
-        }, &.{});
-        abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-        sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
+        sock.snd_una = sock.snd_nxt;
+        local_port = sock.local_port;
+        remote_port = sock.remote_port;
+        seq = sock.snd_nxt;
+        window = tcpWindowLocked(sock);
         sock.snd_nxt +%= 1;
     }
+
+    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, 0, .{ .syn = true }, window, &.{});
 
     var waited: u32 = 0;
     while (waited < 3000) : (waited += 10) {
         {
-            sock.lock.lock();
-            defer sock.lock.unlock();
+            tcp_lock.lock();
+            defer tcp_lock.unlock();
             if (sock.state == .established) return;
             if (sock.recv_rst or sock.state == .closed) return error.ConnectionRefused;
         }
@@ -1425,54 +1401,62 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
 
 fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     if (data.len == 0) return 0;
-    const dst_mac = routeMac(sock.remote_ip) orelse return error.NotFound;
+    const remote_ip = sock.remote_ip;
+    const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
     const chunk_len: usize = @min(data.len, 1200);
-    var buf: [abi.net.max_frame]u8 = undefined;
 
     // wait for previous data to be acked
     var waited0: u32 = 0;
     while (waited0 < 3000) : (waited0 += 10) {
-        sock.lock.lock();
+        tcp_lock.lock();
         const ok = sock.snd_una == sock.snd_nxt;
         const bad = sock.recv_rst or sock.state == .closed;
-        sock.lock.unlock();
+        tcp_lock.unlock();
         if (ok) break;
         if (bad) return error.ConnectionReset;
         sleepNanos(10 * std.time.ns_per_ms);
     }
+
+    var local_port: u16 = undefined;
+    var remote_port: u16 = undefined;
+    var seq: u32 = undefined;
+    var ack: u32 = undefined;
+    var window: u16 = undefined;
     {
-        sock.lock.lock();
-        defer sock.lock.unlock();
+        tcp_lock.lock();
+        defer tcp_lock.unlock();
+        if (!sock.in_use) return error.NotConnected;
         if (sock.snd_una != sock.snd_nxt) return error.TimedOut;
         if (sock.state != .established and sock.state != .close_wait) return error.NotConnected;
-    }
-
-    {
-        sock.lock.lock();
-        defer sock.lock.unlock();
-        const seq = sock.snd_nxt;
-        const total = abi.net.tcp.min_header_len + chunk_len;
-        _ = abi.net.tcp.write(buf[0..total], .{
-            .src_port = sock.local_port,
-            .dst_port = sock.remote_port,
-            .seq = seq,
-            .ack = sock.rcv_nxt,
-            .flags = .{ .ack = true, .psh = true },
-            .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-        }, data[0..chunk_len]);
-        abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-        sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
+        local_port = sock.local_port;
+        remote_port = sock.remote_port;
+        seq = sock.snd_nxt;
+        ack = sock.rcv_nxt;
+        window = tcpWindowLocked(sock);
         sock.snd_nxt +%= @intCast(chunk_len);
     }
 
-    // wait for ACK (simple)
+    var buf: [abi.net.max_frame]u8 = undefined;
+    const total = abi.net.tcp.min_header_len + chunk_len;
+    _ = abi.net.tcp.write(buf[0..total], .{
+        .src_port = local_port,
+        .dst_port = remote_port,
+        .seq = seq,
+        .ack = ack,
+        .flags = .{ .ack = true, .psh = true },
+        .window = window,
+    }, data[0..chunk_len]);
+    abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip);
+    sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
+
+    // wait for ACK (simple stop-and-wait)
     var waited: u32 = 0;
     while (waited < 3000) : (waited += 10) {
-        sock.lock.lock();
-        const done = (sock.snd_una == sock.snd_nxt);
+        tcp_lock.lock();
+        const done = sock.snd_una == sock.snd_nxt;
         const bad = sock.recv_rst or sock.state == .closed;
-        sock.lock.unlock();
+        tcp_lock.unlock();
         if (done) return @intCast(chunk_len);
         if (bad) return error.ConnectionReset;
         sleepNanos(10 * std.time.ns_per_ms);
@@ -1486,18 +1470,22 @@ fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.Socke
 
     var waited: u32 = 0;
     while (waited < 5000) : (waited += 10) {
-        sock.lock.lock();
+        tcp_lock.lock();
+        if (!sock.in_use) {
+            tcp_lock.unlock();
+            return error.NotConnected;
+        }
         if (sock.recv_count > 0) {
             var resp: abi.net.SocketProtocol.RecvResponse = .{};
             const n = sock.recvPop(resp.data[0..limit]);
             resp.len = @intCast(n);
             resp.eof = (sock.recv_count == 0 and (sock.recv_eof or sock.state == .close_wait or sock.state == .closed));
-            sock.lock.unlock();
+            tcp_lock.unlock();
             return resp;
         }
         const eof = sock.recv_eof or sock.state == .close_wait or sock.state == .closed;
         const rst = sock.recv_rst;
-        sock.lock.unlock();
+        tcp_lock.unlock();
         if (rst) return error.ConnectionReset;
         if (eof) return .{ .len = 0, .eof = true, .data = @splat(0) };
         sleepNanos(10 * std.time.ns_per_ms);
@@ -1506,49 +1494,95 @@ fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.Socke
 }
 
 fn tcpCloseBlocking(sock: *TcpSocket) void {
-    const dst_mac = routeMac(sock.remote_ip) orelse return;
+    const remote_ip = sock.remote_ip;
+    const dst_mac = routeMac(remote_ip) orelse {
+        tcp_lock.lock();
+        if (sock.in_use) sock.state = .closed;
+        tcp_lock.unlock();
+        return;
+    };
 
-    sock.lock.lock();
-    switch (sock.state) {
-        .established, .close_wait => {
-            var buf: [abi.net.max_frame]u8 = undefined;
-            const total = abi.net.tcp.min_header_len;
-            _ = abi.net.tcp.write(buf[0..total], .{
-                .src_port = sock.local_port,
-                .dst_port = sock.remote_port,
-                .seq = sock.snd_nxt,
-                .ack = sock.rcv_nxt,
-                .flags = .{ .fin = true, .ack = true },
-                .window = @intCast(@min(sock.recv_buf.len - sock.recv_count, 65535)),
-            }, &.{});
-            abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, sock.remote_ip);
-            sendIpv4(dst_mac, sock.remote_ip, .tcp, buf[0..total]);
-            sock.snd_nxt +%= 1;
-            sock.state = if (sock.state == .close_wait) .last_ack else .fin_wait_1;
-            sock.lock.unlock();
-        },
-        .syn_sent => {
-            sock.state = .closed;
-            sock.lock.unlock();
-        },
-        else => {
-            sock.lock.unlock();
-        },
+    var send_fin = false;
+    var local_port: u16 = 0;
+    var remote_port: u16 = 0;
+    var seq: u32 = 0;
+    var ack: u32 = 0;
+    var window: u16 = 0;
+
+    tcp_lock.lock();
+    if (sock.in_use) {
+        switch (sock.state) {
+            .established, .close_wait => {
+                send_fin = true;
+                local_port = sock.local_port;
+                remote_port = sock.remote_port;
+                seq = sock.snd_nxt;
+                ack = sock.rcv_nxt;
+                window = tcpWindowLocked(sock);
+                sock.snd_nxt +%= 1;
+                sock.state = if (sock.state == .close_wait) .last_ack else .fin_wait_1;
+            },
+            .syn_sent => sock.state = .closed,
+            else => {},
+        }
+    }
+    tcp_lock.unlock();
+
+    if (send_fin) {
+        sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{});
     }
 
     var waited: u32 = 0;
     while (waited < 1000) : (waited += 10) {
-        sock.lock.lock();
-        const done = sock.state == .closed or sock.recv_rst or sock.state == .fin_wait_2;
-        sock.lock.unlock();
+        tcp_lock.lock();
+        const done = !sock.in_use or sock.state == .closed or sock.recv_rst or sock.state == .fin_wait_2;
+        tcp_lock.unlock();
         if (done) break;
         sleepNanos(10 * std.time.ns_per_ms);
+    }
+}
+
+fn tcpTimerMain() void {
+    const poll_ns: u128 = 250 * std.time.ns_per_ms;
+    while (true) {
+        sleepNanos(poll_ns);
+        const now = nowNanos();
+        var pending: [max_tcp_sockets]TcpOutgoing = undefined;
+        var pending_n: usize = 0;
+        var reaped: usize = 0;
+
+        tcp_lock.lock();
+        for (&tcp_sockets) |*s| {
+            if (!s.in_use or s.state != .syn_received) continue;
+            if (abi.net_tcp.isStale(now, s.state_since_ns, abi.net_tcp.syn_received_timeout_ns)) {
+                s.resetFields();
+                reaped += 1;
+                continue;
+            }
+            if (abi.net_tcp.shouldRetransmitSynAck(
+                now,
+                s.last_syn_ack_ns,
+                s.syn_ack_retries,
+                abi.net_tcp.syn_ack_retransmit_interval_ns,
+                abi.net_tcp.syn_ack_max_retries,
+            )) {
+                s.last_syn_ack_ns = now;
+                s.syn_ack_retries += 1;
+                pending[pending_n] = tcpSynAckReplyLocked(s);
+                pending_n += 1;
+            }
+        }
+        tcp_lock.unlock();
+
+        if (reaped > 0) log.info("tcp reaped {} stale syn_received socket(s)", .{reaped});
+        for (pending[0..pending_n]) |reply| sendTcpOutgoing(reply);
     }
 }
 
 const SocketServer = struct {
     recv: caps.Receiver,
     sock: *TcpSocket,
+    closed: bool = false,
 
     pub const routes = .{
         socketSend,
@@ -1587,6 +1621,7 @@ fn socketClose(
 ) !void {
     tcpCloseBlocking(daemon.ctx.sock);
     tcpRelease(daemon.ctx.sock);
+    daemon.ctx.closed = true;
     handler.reply.send(.{ .ok = {} });
 }
 
@@ -1596,20 +1631,23 @@ fn socketThreadMain(sock: *TcpSocket, recv: caps.Receiver) void {
         .sock = sock,
     });
     var msg: ?abi.sys.Message = null;
-    while (true) {
+    while (!server.ctx.closed) {
         server.runOnce(&msg) catch |err| switch (err) {
             error.ChannelClosed, error.BadHandle => break,
             else => log.warn("socket handler error: {}", .{err}),
         };
-        if (!sock.in_use) break;
     }
     recv.close();
-    tcpRelease(sock);
+    if (!server.ctx.closed) {
+        tcpCloseBlocking(sock);
+        tcpRelease(sock);
+    }
 }
 
 const ListenerServer = struct {
     recv: caps.Receiver,
     listener: *TcpListener,
+    closed: bool = false,
 
     pub const routes = .{
         listenerAccept,
@@ -1624,45 +1662,48 @@ fn listenerAccept(
 ) !void {
     const listener = daemon.ctx.listener;
 
-    if (listener.pop()) |sock| {
-        const rx, const tx = caps.channel() catch |err| {
-            tcpCloseBlocking(sock);
-            tcpRelease(sock);
-            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+    tcp_lock.lock();
+    const pop_result = listener.popLocked();
+    if (pop_result == null) {
+        const closed = listener.closed or !listener.in_use;
+        tcp_lock.unlock();
+        if (closed) {
+            handler.reply.send(.{ .err = .bad_handle });
             return;
-        };
-
-        const thread = caps.Thread.create(caps.Process.self) catch |err| {
-            rx.close();
-            tx.close();
-            tcpCloseBlocking(sock);
-            tcpRelease(sock);
-            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
-            return;
-        };
-
-        abi.thread.spawnOptions(socketThreadMain, .{ sock, rx }, .{ .thread = thread, .stack_size = 1024 * 1024 }) catch |err| {
-            rx.close();
-            tx.close();
-            tcpCloseBlocking(sock);
-            tcpRelease(sock);
-            handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
-            return;
-        };
-
-        log.info("tcp accepted {f}:{} -> local {}", .{ sock.remote_ip, sock.remote_port, sock.local_port });
-        handler.reply.send(.{ .ok = tx });
+        }
+        handler.reply.send(.{ .err = .retry });
         return;
     }
+    tcp_lock.unlock();
+    const sock = pop_result.?;
 
-    listener.lock.lock();
-    const closed = listener.closed or !listener.in_use;
-    listener.lock.unlock();
-    if (closed) {
-        handler.reply.send(.{ .err = .bad_handle });
+    const rx, const tx = caps.channel() catch |err| {
+        tcpCloseBlocking(sock);
+        tcpRelease(sock);
+        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
         return;
-    }
-    handler.reply.send(.{ .err = .retry });
+    };
+
+    const thread = caps.Thread.create(caps.Process.self) catch |err| {
+        rx.close();
+        tx.close();
+        tcpCloseBlocking(sock);
+        tcpRelease(sock);
+        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+        return;
+    };
+
+    abi.thread.spawnOptions(socketThreadMain, .{ sock, rx }, .{ .thread = thread, .stack_size = 1024 * 1024 }) catch |err| {
+        rx.close();
+        tx.close();
+        tcpCloseBlocking(sock);
+        tcpRelease(sock);
+        handler.reply.send(.{ .err = abi.sys.errorToEnum(err) });
+        return;
+    };
+
+    log.info("tcp accepted {f}:{} -> local {}", .{ sock.remote_ip, sock.remote_port, sock.local_port });
+    handler.reply.send(.{ .ok = tx });
 }
 
 fn listenerClose(
@@ -1670,6 +1711,7 @@ fn listenerClose(
     handler: abi.lpc.Handler(abi.net.ListenerProtocol.CloseRequest),
 ) !void {
     tcpListenerRelease(daemon.ctx.listener);
+    daemon.ctx.closed = true;
     handler.reply.send(.{ .ok = {} });
 }
 
@@ -1679,15 +1721,14 @@ fn listenerThreadMain(listener: *TcpListener, recv: caps.Receiver) void {
         .listener = listener,
     });
     var msg: ?abi.sys.Message = null;
-    while (true) {
+    while (!server.ctx.closed) {
         server.runOnce(&msg) catch |err| switch (err) {
             error.ChannelClosed, error.BadHandle => break,
             else => log.warn("listener handler error: {}", .{err}),
         };
-        if (!listener.in_use) break;
     }
     recv.close();
-    tcpListenerRelease(listener);
+    if (!server.ctx.closed) tcpListenerRelease(listener);
 }
 
 //
@@ -2049,6 +2090,9 @@ pub fn main() !void {
 
         const rx_thread = try caps.Thread.create(caps.Process.self);
         try abi.thread.spawnOptions(rxThreadMain, .{}, .{ .thread = rx_thread });
+
+        const tcp_timer_thread = try caps.Thread.create(caps.Process.self);
+        try abi.thread.spawnOptions(tcpTimerMain, .{}, .{ .thread = tcp_timer_thread });
 
         if (!dhcpAcquire()) {
             log.warn("DHCP failed, using static configuration", .{});

@@ -163,7 +163,7 @@ pub fn build(b: *std.Build) !void {
     const root_bin = createRootBin(b, &opts, abi);
     const kernel_elf = try createKernelElf(b, &opts, abi, rbtree, opts.testing);
     const initfs_virtual_dir = try createInitfsVirtualDir(b, &opts, abi, gui, rbtree);
-    const initfs_tar_zst = try createInitfsTarZst(b, &opts, initfs_virtual_dir);
+    const initfs_tar_zst = try createInitfsTarZst(b, &opts, initfs_virtual_dir, true);
     const hiillos_img = createImg(b, &opts, kernel_elf, initfs_tar_zst, root_bin, true);
 
     const check_step = b.step("check", "ZLS build check");
@@ -173,7 +173,8 @@ pub fn build(b: *std.Build) !void {
 
     runQemuProfiler(b, &opts, kernel_elf, hiillos_img);
     runQemu(b, &opts, hiillos_img);
-    runQemuNetTests(b, &opts, hiillos_img);
+    const net_test_img = try createNetTestImg(b, &opts, kernel_elf, initfs_virtual_dir, root_bin);
+    runQemuNetTests(b, &opts, net_test_img);
 
     if (!opts.testing) {
         // a second image with the kernel test runner, booted in QEMU
@@ -343,6 +344,7 @@ fn runQemuNetTests(
     run_tests.addFileArg(hiillos_img);
     run_tests.addArg(opts.ovmf_fd);
     run_tests.addArg(if (opts.kvm) "kvm" else "tcg");
+    run_tests.addFileArg(b.path("src/tools/net_test_client.py"));
 
     const test_step = b.step("net-test", "Run networking integration tests in QEMU");
     test_step.dependOn(&run_tests.step);
@@ -406,10 +408,25 @@ fn createInitfsVirtualDir(
     return initfs;
 }
 
+fn createNetTestImg(
+    b: *std.Build,
+    opts: *const Opts,
+    kernel_elf: std.Build.LazyPath,
+    initfs_virtual_dir: *std.Build.Step.WriteFile,
+    root_bin: std.Build.LazyPath,
+) !std.Build.LazyPath {
+    const net_initfs = b.addNamedWriteFiles("create net test initfs root");
+    _ = net_initfs.addCopyDirectory(initfs_virtual_dir.getDirectory(), ".", .{});
+    _ = net_initfs.addCopyDirectory(b.path("src/net_test_initfs"), ".", .{});
+    const net_initfs_tar_zst = try createInitfsTarZst(b, opts, net_initfs, false);
+    return createImg(b, opts, kernel_elf, net_initfs_tar_zst, root_bin, false);
+}
+
 fn createInitfsTarZst(
     b: *std.Build,
     opts: *const Opts,
     initfs_virtual_dir: *std.Build.Step.WriteFile,
+    install: bool,
 ) !std.Build.LazyPath {
     const initfs_tar_zst = b.addSystemCommand(&.{
         "tar",
@@ -427,8 +444,10 @@ fn createInitfsTarZst(
     initfs_tar_zst.addDirectoryArg(initfs_virtual_dir.getDirectory());
     initfs_tar_zst.addArg(".");
 
-    const install_initfs_tar_zst = b.addInstallFile(initfs_tar_zst_file, "initfs.tar.zst");
-    b.getInstallStep().dependOn(&install_initfs_tar_zst.step);
+    if (install) {
+        const install_initfs_tar_zst = b.addInstallFile(initfs_tar_zst_file, "initfs.tar.zst");
+        b.getInstallStep().dependOn(&install_initfs_tar_zst.step);
+    }
 
     return initfs_tar_zst_file;
 }
