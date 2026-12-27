@@ -1865,21 +1865,9 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
 
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
 
-    // wait for ACK of this segment
-    const ack_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
-    const end_seq = seq +% @as(u32, @intCast(chunk_len));
-    while (true) {
-        tcp_lock.lock();
-        const done = !abi.net.tcp.seqBefore(sock.snd_una, end_seq) or sock.snd_una == end_seq;
-        const bad = sock.recv_rst or sock.state == .closed;
-        const wake = sock.wake_seq.load(.acquire);
-        tcp_lock.unlock();
-        if (done) return @intCast(chunk_len);
-        if (bad) return error.ConnectionReset;
-        const now = nowNanos();
-        if (now >= ack_deadline) return error.TimedOut;
-        tcpWaitSock(sock, wake, @max(ack_deadline - now, 1));
-    }
+    // Pipelined: segment is queued for retransmit; return once transmitted.
+    // Backpressure is applied by queue/window wait above.
+    return @intCast(chunk_len);
 }
 
 fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.SocketProtocol.RecvResponse {
@@ -1950,14 +1938,38 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
     tcp_lock.unlock();
 
     if (send_fin) {
-        tcp_lock.lock();
-        sock.pending[0].valid = true;
-        sock.pending[0].seq = seq;
-        sock.pending[0].len = 0;
-        sock.pending[0].flags = .{ .fin = true, .ack = true };
-        sock.pending[0].last_ns = nowNanos();
-        sock.pending[0].retries = 0;
-        tcp_lock.unlock();
+        // drain in-flight data before FIN
+        const drain_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
+        while (true) {
+            tcp_lock.lock();
+            var inflight = false;
+            for (&sock.pending) |*p| {
+                if (p.valid) {
+                    inflight = true;
+                    break;
+                }
+            }
+            const bad = sock.recv_rst or sock.state == .closed;
+            const wake0 = sock.wake_seq.load(.acquire);
+            if (!inflight and !bad) {
+                // use seq captured before drain (snd_nxt already incremented for FIN)
+                ack = sock.rcv_nxt;
+                window = tcpWindowLocked(sock);
+                sock.pending[0].valid = true;
+                sock.pending[0].seq = seq;
+                sock.pending[0].len = 0;
+                sock.pending[0].flags = .{ .fin = true, .ack = true };
+                sock.pending[0].last_ns = nowNanos();
+                sock.pending[0].retries = 0;
+                tcp_lock.unlock();
+                break;
+            }
+            tcp_lock.unlock();
+            if (bad) return;
+            const now0 = nowNanos();
+            if (now0 >= drain_deadline) return;
+            tcpWaitSock(sock, wake0, @max(drain_deadline - now0, 1));
+        }
         sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{}, &.{});
     }
 
