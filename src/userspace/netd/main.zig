@@ -395,6 +395,7 @@ var dhcp_lock: abi.thread.Mutex = .{};
 var dhcp_expected_xid: u32 = 0;
 var dhcp_reply: DhcpReply = .{};
 var dhcp_wake_seq: std.atomic.Value(u32) = .init(0);
+var dhcp_timeout_count: u32 = 0;
 
 fn dhcpWake() void {
     _ = dhcp_wake_seq.fetchAdd(1, .release);
@@ -489,6 +490,8 @@ fn waitDhcpReply(
         dhcp_lock.unlock();
         dhcpWait(seq);
     }
+    dhcp_timeout_count += 1;
+    log.warn("DHCP: reply timeout xid=0x{x} want={} (total_timeouts={})", .{ xid, @intFromEnum(want), dhcp_timeout_count });
     return null;
 }
 
@@ -572,6 +575,7 @@ var dns_cache: [dns_cache_max]?DnsCacheEntry = @splat(null);
 var dns_cache_lock: abi.thread.Mutex = .{};
 var dns_next_id: u16 = 0x1000;
 
+const dns_pending_max = 4;
 const DnsPending = struct {
     active: bool = false,
     id: u16 = 0,
@@ -580,9 +584,12 @@ const DnsPending = struct {
     reply: [abi.net.dns.max_message_len]u8 = undefined,
 };
 
-var dns_pending: DnsPending = .{};
+var dns_pending: [dns_pending_max]DnsPending = @splat(.{});
 var dns_pending_lock: abi.thread.Mutex = .{};
 var dns_wake_seq: std.atomic.Value(u32) = .init(0);
+var dns_timeout_count: u32 = 0;
+var tcp_accept_waiter_full_count: u32 = 0;
+var tcp_backlog_full_count: u32 = 0;
 
 fn dnsWake() void {
     _ = dns_wake_seq.fetchAdd(1, .release);
@@ -647,39 +654,50 @@ fn dnsCacheInsert(name: []const u8, ip: abi.net.Ipv4, ttl: u32) void {
     }
 }
 
-fn dnsSetPending(id: u16) void {
+fn dnsSetPending(id: u16) bool {
     dns_pending_lock.lock();
     defer dns_pending_lock.unlock();
-
-    dns_pending.active = true;
-    dns_pending.id = id;
-    dns_pending.replied = false;
-    dns_pending.reply_len = 0;
+    // Reuse free slot, or stale slot with same id.
+    var free: ?*DnsPending = null;
+    for (&dns_pending) |*slot| {
+        if (slot.active and slot.id == id) {
+            slot.replied = false;
+            slot.reply_len = 0;
+            return true;
+        }
+        if (!slot.active and free == null) free = slot;
+    }
+    const slot = free orelse return false;
+    slot.* = .{ .active = true, .id = id, .replied = false, .reply_len = 0, .reply = undefined };
+    return true;
 }
 
-fn dnsClearPending() void {
+fn dnsClearPending(id: u16) void {
     dns_pending_lock.lock();
     defer dns_pending_lock.unlock();
-
-    dns_pending.active = false;
-    dns_pending.replied = false;
+    for (&dns_pending) |*slot| {
+        if (slot.active and slot.id == id) {
+            slot.active = false;
+            slot.replied = false;
+        }
+    }
 }
 
 fn dnsTakeReply(id: u16, out: []u8) ?usize {
     dns_pending_lock.lock();
     defer dns_pending_lock.unlock();
-
-    if (!dns_pending.active or dns_pending.id != id or !dns_pending.replied) {
-        return null;
+    for (&dns_pending) |*slot| {
+        if (!slot.active or slot.id != id or !slot.replied) continue;
+        const len = slot.reply_len;
+        if (len > out.len) {
+            slot.replied = false;
+            return null;
+        }
+        @memcpy(out[0..len], slot.reply[0..len]);
+        slot.replied = false;
+        return len;
     }
-    const len = dns_pending.reply_len;
-    if (len > out.len) {
-        dns_pending.replied = false;
-        return null;
-    }
-    @memcpy(out[0..len], dns_pending.reply[0..len]);
-    dns_pending.replied = false;
-    return len;
+    return null;
 }
 
 fn processDnsPacket(
@@ -695,15 +713,17 @@ fn processDnsPacket(
     const id = (@as(u16, payload[0]) << 8) | payload[1];
 
     dns_pending_lock.lock();
-    if (!dns_pending.active or dns_pending.id != id) {
-        dns_pending_lock.unlock();
-        return;
+    var matched = false;
+    for (&dns_pending) |*slot| {
+        if (!slot.active or slot.id != id) continue;
+        @memcpy(slot.reply[0..payload.len], payload);
+        slot.reply_len = payload.len;
+        slot.replied = true;
+        matched = true;
+        break;
     }
-    @memcpy(dns_pending.reply[0..payload.len], payload);
-    dns_pending.reply_len = payload.len;
-    dns_pending.replied = true;
     dns_pending_lock.unlock();
-    dnsWake();
+    if (matched) dnsWake();
 }
 
 fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
@@ -758,8 +778,13 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
     };
 
     var reply_buf: [abi.net.dns.max_message_len]u8 = undefined;
+    if (!dnsSetPending(id)) {
+        log.warn("DNS: no pending slot for {s}", .{name});
+        return error.Retry;
+    }
+    defer dnsClearPending(id);
+
     for (0..3) |attempt| {
-        dnsSetPending(id);
         sendUdp(dst_mac, dns_server, dns_client_port, 53, query[0..query_len]);
         log.info("DNS query {s} id=0x{x} -> {f}", .{ name, id, dns_server });
 
@@ -779,7 +804,6 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
         }
 
         if (reply_len) |len| {
-            dnsClearPending();
             const resp = abi.net.dns.parseResponse(reply_buf[0..len]) catch |err| {
                 log.warn("DNS: invalid response for {s}: {}", .{ name, err });
                 continue;
@@ -806,12 +830,13 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
             dnsCacheInsert(name, answer.addr, answer.ttl);
             return answer.addr;
         }
-        log.warn("DNS query {s} timed out (attempt {})", .{
+        dns_timeout_count += 1;
+        log.warn("DNS query {s} timed out (attempt {}, total_timeouts={})", .{
             name,
             attempt + 1,
+            dns_timeout_count,
         });
     }
-    dnsClearPending();
     return error.NotFound;
 }
 
@@ -1406,6 +1431,8 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
 
                     if (rejected) {
                         // Listener closed or backlog full: reset the connection.
+                        tcp_backlog_full_count += 1;
+                        log.warn("tcp: passive handshake rejected (listener/backlog full) count={}", .{tcp_backlog_full_count});
                         reply = .{
                             .remote_ip = sock.remote_ip,
                             .local_port = sock.local_port,
@@ -1796,7 +1823,8 @@ fn tcpTimerMain() void {
                 if (expire_at < next_ns) next_ns = expire_at;
             }
             if (s.pending_valid and s.pending_last_ns != 0) {
-                const retransmit_at = s.pending_last_ns +| abi.net_tcp.data_retransmit_interval_ns;
+                const interval = abi.net_tcp.rtoBackoffNs(abi.net_tcp.data_retransmit_interval_ns, s.pending_retries);
+                const retransmit_at = s.pending_last_ns +| interval;
                 if (retransmit_at < next_ns) next_ns = retransmit_at;
             }
         }
@@ -1855,7 +1883,7 @@ fn tcpTimerMain() void {
                     now,
                     s.pending_last_ns,
                     s.pending_retries,
-                    abi.net_tcp.data_retransmit_interval_ns,
+                    abi.net_tcp.rtoBackoffNs(abi.net_tcp.data_retransmit_interval_ns, s.pending_retries),
                     abi.net_tcp.data_max_retries,
                 )) {
                     .none => {},
@@ -2105,7 +2133,9 @@ fn listenerAcceptCommon(
         return;
     }
     if (!listener.pushAcceptWaiterLocked(detached, deadline_ns)) {
+        tcp_accept_waiter_full_count += 1;
         tcp_lock.unlock();
+        log.warn("tcp: accept waiter queue full count={}", .{tcp_accept_waiter_full_count});
         fulfillAcceptWithError(&detached, .retry);
         return;
     }
@@ -2269,6 +2299,7 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
 var arp_last_req_ns: u128 = 0;
 var arp_last_req_ip: abi.net.Ipv4 = abi.net.Ipv4.any;
 var arp_req_lock: abi.thread.Mutex = .{};
+var arp_timeout_count: u32 = 0;
 
 fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
     if (arpLookup(ip)) |m| return m;
@@ -2295,6 +2326,8 @@ fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
         }
         if (arpLookup(ip)) |m| return m;
     }
+    arp_timeout_count += 1;
+    log.warn("ARP: resolve timeout for {f} (total_timeouts={})", .{ ip, arp_timeout_count });
     return null;
 }
 
@@ -2317,6 +2350,7 @@ fn waitForPingReply(seq: u16) bool {
         ping_replied = false;
         return true;
     }
+    log.warn("ping: timeout seq={} ", .{seq});
     return false;
 }
 

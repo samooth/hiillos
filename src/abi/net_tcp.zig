@@ -596,6 +596,29 @@ test "synchronized: time_wait acking stays in time_wait" {
     try std.testing.expectEqual(State.time_wait, a.next);
 }
 
+test "close loss recovery: last_ack retransmit until ack of fin" {
+    // Passive close: we received FIN, sent ACK+FIN, now in LAST_ACK waiting for ACK of our FIN.
+    const state = State.last_ack;
+    const snd_una: u32 = 500;
+    const snd_nxt: u32 = 501; // our FIN occupies one seq
+    const rcv_nxt: u32 = 900;
+
+    // No ACK yet -> retransmit FIN.
+    try std.testing.expectEqual(
+        RetransmitAction.retransmit,
+        retransmitAction(2000 + rtoBackoffNs(data_retransmit_interval_ns, 0), 2000, 0, rtoBackoffNs(data_retransmit_interval_ns, 0), data_max_retries),
+    );
+
+    // Wrong/old ack does not close.
+    const wrong = onSynchronizedSegment(state, .{ .ack = true }, rcv_nxt, snd_una, snd_una, snd_nxt, rcv_nxt, 0, 100);
+    try std.testing.expectEqual(State.last_ack, wrong.next);
+
+    // Correct ACK of our FIN closes.
+    const ok = onSynchronizedSegment(state, .{ .ack = true }, rcv_nxt, snd_nxt, snd_una, snd_nxt, rcv_nxt, 0, 100);
+    try std.testing.expect(ok.accepted_ack);
+    try std.testing.expectEqual(State.closed, ok.next);
+}
+
 test "synchronized: fin_wait_1 fin loss recovery path (ack then fin)" {
     // ACK of our FIN arrives first -> fin_wait_2
     const a1 = onSynchronizedSegment(.fin_wait_1, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
@@ -611,4 +634,47 @@ test "synchronized: fin_wait_1 ack that does not ack our fin stays fin_wait_1" {
     const a = onSynchronizedSegment(.fin_wait_1, .{ .ack = true }, 10, 5, 5, 6, 10, 0, 100);
     try std.testing.expect(a.accepted_ack);
     try std.testing.expectEqual(State.fin_wait_1, a.next);
+}
+
+test "close loss recovery: fin retransmit then fin_wait_2 then time_wait expiry" {
+    // Local app closed: stack sent FIN(seq=100) and went FIN_WAIT_1 (snd_nxt=101).
+    var state = State.fin_wait_1;
+    const snd_una: u32 = 100;
+    const snd_nxt: u32 = 101;
+    const rcv_nxt: u32 = 200;
+
+    // No ACK for our FIN yet -> retransmit decision fires.
+    try std.testing.expectEqual(
+        RetransmitAction.retransmit,
+        retransmitAction(1000 + data_retransmit_interval_ns, 1000, 0, rtoBackoffNs(data_retransmit_interval_ns, 0), data_max_retries),
+    );
+    // Second retransmit uses backoff.
+    try std.testing.expectEqual(
+        RetransmitAction.none,
+        retransmitAction(1000 + data_retransmit_interval_ns + 1, 1000 + data_retransmit_interval_ns, 1, rtoBackoffNs(data_retransmit_interval_ns, 1), data_max_retries),
+    );
+    try std.testing.expectEqual(
+        RetransmitAction.retransmit,
+        retransmitAction(1000 + data_retransmit_interval_ns + rtoBackoffNs(data_retransmit_interval_ns, 1), 1000 + data_retransmit_interval_ns, 1, rtoBackoffNs(data_retransmit_interval_ns, 1), data_max_retries),
+    );
+
+    // Peer eventually ACKs our FIN only.
+    const ack_fin = onSynchronizedSegment(state, .{ .ack = true }, rcv_nxt, snd_nxt, snd_una, snd_nxt, rcv_nxt, 0, 100);
+    try std.testing.expect(ack_fin.accepted_ack);
+    try std.testing.expectEqual(State.fin_wait_2, ack_fin.next);
+    state = ack_fin.next;
+
+    // Peer FIN arrives later (FIN loss recovered by retransmit on peer side; we just receive it).
+    const peer_fin = onSynchronizedSegment(state, .{ .ack = true, .fin = true }, rcv_nxt, snd_nxt, snd_nxt, snd_nxt, rcv_nxt, 0, 100);
+    try std.testing.expect(peer_fin.accept_fin);
+    try std.testing.expect(peer_fin.send_ack);
+    try std.testing.expectEqual(State.time_wait, peer_fin.next);
+    state = peer_fin.next;
+
+    // TIME_WAIT expires.
+    const entered: u128 = 10_000;
+    try std.testing.expect(!shouldExpireTimeWait(entered + time_wait_ns - 1, entered));
+    try std.testing.expect(shouldExpireTimeWait(entered + time_wait_ns, entered));
+    // model state stays time_wait until owner expires it
+    try std.testing.expectEqual(State.time_wait, state);
 }
