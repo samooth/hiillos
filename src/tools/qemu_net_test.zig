@@ -220,7 +220,7 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id, client_
         std.debug.print("{s}\n", .{line});
 
         if (std.mem.indexOf(u8, line, "DHCP lease:") != null) saw_dhcp.store(true, .seq_cst);
-        if (std.mem.indexOf(u8, line, "netd: stats arp_timeouts=") != null) saw_netd_stats.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "tcp_accepts=5") != null) saw_netd_stats.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "ping 10.0.2.2: sent 1 received 1") != null) saw_ping.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "resolve example.com ->") != null) saw_resolve.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "http: HTTP/1.0 200 OK") != null) saw_http_ok.store(true, .seq_cst);

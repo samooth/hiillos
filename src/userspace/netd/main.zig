@@ -124,6 +124,7 @@ fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
         const entry = maybe_entry orelse continue;
         if (!ipEqual(entry.ip, ip)) continue;
         if (entry.expires_ns <= now) continue;
+        arp_cache_hit_count += 1;
         return entry.mac;
     }
     return null;
@@ -678,8 +679,27 @@ var dns_pending: [dns_pending_max]DnsPending = @splat(.{});
 var dns_pending_lock: abi.thread.Mutex = .{};
 var dns_wake_seq: std.atomic.Value(u32) = .init(0);
 var dns_timeout_count: u32 = 0;
+var dns_cache_hit_count: u32 = 0;
+var arp_cache_hit_count: u32 = 0;
+var tcp_accept_count: u32 = 0;
 var tcp_accept_waiter_full_count: u32 = 0;
 var tcp_backlog_full_count: u32 = 0;
+
+fn logNetdStats() void {
+    log.info("netd: stats arp_timeouts={} dns_timeouts={} dhcp_timeouts={} dhcp_renew={} dhcp_rebind={} dhcp_expire={} tcp_accept_waiter_full={} tcp_backlog_full={} arp_cache_hits={} dns_cache_hits={} tcp_accepts={}", .{
+        arp_timeout_count,
+        dns_timeout_count,
+        dhcp_timeout_count,
+        dhcp_renew_count,
+        dhcp_rebind_count,
+        dhcp_expire_count,
+        tcp_accept_waiter_full_count,
+        tcp_backlog_full_count,
+        arp_cache_hit_count,
+        dns_cache_hit_count,
+        tcp_accept_count,
+    });
+}
 
 fn dnsWake() void {
     _ = dns_wake_seq.fetchAdd(1, .release);
@@ -702,6 +722,7 @@ fn dnsCacheLookup(name: []const u8) ?abi.net.Ipv4 {
         if (len != name.len) continue;
         if (!std.mem.eql(u8, entry.name[0..len], name)) continue;
         if (entry.expires_ns <= now) continue;
+        dns_cache_hit_count += 1;
         return entry.ip;
     }
     return null;
@@ -1599,6 +1620,11 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         if (handoff_waiter) |w| {
                             pending_accept_waiter = w;
                             pending_accept_sock = sock;
+                            tcp_accept_count += 1;
+                            if (tcp_accept_count == 5) logNetdStats();
+                        } else {
+                            tcp_accept_count += 1;
+                            if (tcp_accept_count == 5) logNetdStats();
                         }
                     }
                 }
@@ -2951,16 +2977,7 @@ pub fn main() !void {
             gateway,
             dns_server,
         });
-        log.info("netd: stats arp_timeouts={} dns_timeouts={} dhcp_timeouts={} dhcp_renew={} dhcp_rebind={} dhcp_expire={} tcp_accept_waiter_full={} tcp_backlog_full={}", .{
-            arp_timeout_count,
-            dns_timeout_count,
-            dhcp_timeout_count,
-            dhcp_renew_count,
-            dhcp_rebind_count,
-            dhcp_expire_count,
-            tcp_accept_waiter_full_count,
-            tcp_backlog_full_count,
-        });
+        logNetdStats();
     } else {
         log.warn("netd: no NIC available", .{});
     }
