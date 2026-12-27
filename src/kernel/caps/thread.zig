@@ -71,6 +71,8 @@ pub const Thread = struct {
     //     notify_wait,
     //     frame_transient_sleep,
     // },
+    /// absolute HPET nanos deadline for futex waits (0 = none)
+    futex_deadline_ns: u128 = 0,
     /// scheduler linked list,
     /// requires holding the correct queue's lock to use instead of this thread's lock
     scheduler_queue_node: Queue.Node = .{},

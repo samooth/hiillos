@@ -59,6 +59,15 @@ pub fn bootInfoInstallHpet(boot_info: *caps.Frame, thread: *caps.Thread) !void {
     );
 }
 
+pub fn nanoTimestamp() ?u128 {
+    const frame = hpet_frame orelse return null;
+    const regs: *volatile HpetRegs = @ptrFromInt(addr.physPageToVirt(frame.chunks[0]));
+    const period_fs: u128 = regs.getCaps().counter_period_femtoseconds;
+    if (period_fs == 0) return null;
+    const ticks: u128 = regs.main_counter_value;
+    return (ticks * period_fs) / 1_000_000;
+}
+
 pub var hpet_frame: ?*caps.Frame = null;
 
 const Hpet = extern struct {

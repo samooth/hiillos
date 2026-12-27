@@ -4,6 +4,7 @@ const std = @import("std");
 const addr = @import("../addr.zig");
 const arch = @import("../arch.zig");
 const caps = @import("../caps.zig");
+const hpet = @import("../hpet.zig");
 const lock = @import("../lock.zig");
 const proc = @import("../proc.zig");
 
@@ -14,6 +15,82 @@ const log = std.log.scoped(.futex);
 
 //
 
+const TimedWait = struct {
+    thread: ?*caps.Thread = null,
+    deadline_ns: u128 = 0,
+};
+
+var timed_waits_lock: lock.TrackingSpinMutex = .{};
+var timed_waits: [256]TimedWait = @splat(.{});
+
+fn registerTimedWait(thread: *caps.Thread, deadline_ns: u128) void {
+    timed_waits_lock.lock();
+    defer timed_waits_lock.unlock();
+    for (&timed_waits) |*slot| {
+        if (slot.thread == thread) {
+            slot.deadline_ns = deadline_ns;
+            return;
+        }
+    }
+    for (&timed_waits) |*slot| {
+        if (slot.thread == null) {
+            slot.* = .{ .thread = thread, .deadline_ns = deadline_ns };
+            return;
+        }
+    }
+}
+
+fn clearTimedWait(thread: *caps.Thread) void {
+    timed_waits_lock.lock();
+    defer timed_waits_lock.unlock();
+    for (&timed_waits) |*slot| {
+        if (slot.thread == thread) slot.* = .{};
+    }
+}
+
+fn reapExpired() void {
+    const now = hpet.nanoTimestamp() orelse return;
+
+    var expired: [16]*caps.Thread = undefined;
+    var n: usize = 0;
+
+    timed_waits_lock.lock();
+    for (&timed_waits) |*slot| {
+        const th = slot.thread orelse continue;
+        if (slot.deadline_ns == 0 or now < slot.deadline_ns) continue;
+        expired[n] = th;
+        n += 1;
+        slot.* = .{};
+        if (n >= expired.len) break;
+    }
+    timed_waits_lock.unlock();
+
+    for (expired[0..n]) |th| {
+        th.lock.lock();
+        const should = th.futex_deadline_ns != 0 and th.futex_deadline_ns <= now and th.status == .waiting;
+        th.lock.unlock();
+        if (!should) {
+            clearTimedWait(th);
+            continue;
+        }
+
+        caps.Thread.Queue.removeThread(th, .running) catch {
+            th.lock.lock();
+            const dl = th.futex_deadline_ns;
+            th.lock.unlock();
+            if (dl != 0) registerTimedWait(th, dl);
+            continue;
+        };
+
+        th.lock.lock();
+        const dequeued = th.status == .running and th.current_or_previous_queue == null;
+        th.futex_deadline_ns = 0;
+        th.lock.unlock();
+        clearTimedWait(th);
+        if (dequeued) proc.ready(th);
+    }
+}
+
 pub fn wait(
     trap: *arch.TrapRegs,
     thread: *caps.Thread,
@@ -23,18 +100,29 @@ pub fn wait(
     const flags = abi.sys.FutexFlags.fromInt(@truncate(trap.arg2));
     const timeout_lo: u64 = @truncate(trap.arg3);
     const timeout_hi: u64 = @truncate(trap.arg4);
-    const _timeout_ns: u128 = (@as(u128, timeout_hi) << 64) | @as(u128, timeout_lo);
-    _ = _timeout_ns; // TODO: timed futex wake (needs kernel time source + timed queue)
+    const timeout_ns: u128 = (@as(u128, timeout_hi) << 64) | @as(u128, timeout_lo);
 
     // TODO: sizes other than u32 and private mode
     if (flags.private or flags.size != .bits32) {
         return Error.Unimplemented;
     }
 
+    reapExpired();
+
     const futex = try physAddr(*std.atomic.Value(u32), thread, futex_ptr);
     if (futex.load(.acquire) != value) {
         // early fail
         return;
+    }
+
+    const deadline_ns: u128 = if (timeout_ns == 0)
+        0
+    else
+        (hpet.nanoTimestamp() orelse 0) +| timeout_ns;
+
+    if (deadline_ns != 0) {
+        const now = hpet.nanoTimestamp() orelse 0;
+        if (now != 0 and now >= deadline_ns) return;
     }
 
     const futex_queue = &futex_queues[addressHash(futex)];
@@ -46,10 +134,26 @@ pub fn wait(
 
     if (futex.load(.acquire) != value) {
         // late fail
+        thread.futex_deadline_ns = 0;
         thread.lock.unlock();
         futex_queue.lock.unlock();
         proc.switchUndo(thread);
         return;
+    }
+
+    if (deadline_ns != 0) {
+        const now = hpet.nanoTimestamp() orelse 0;
+        if (now != 0 and now >= deadline_ns) {
+            thread.futex_deadline_ns = 0;
+            thread.lock.unlock();
+            futex_queue.lock.unlock();
+            proc.switchUndo(thread);
+            return;
+        }
+        thread.futex_deadline_ns = deadline_ns;
+        registerTimedWait(thread, deadline_ns);
+    } else {
+        thread.futex_deadline_ns = 0;
     }
 
     // sleep the thread
@@ -73,6 +177,8 @@ pub fn wake(
     trap: *arch.TrapRegs,
     thread: *caps.Thread,
 ) Error!void {
+    reapExpired();
+
     const futex_ptr = try addr.Virt.fromUser(trap.arg0);
     const count = trap.arg1;
     const flags = abi.sys.FutexFlags.fromInt(@truncate(trap.arg2));
@@ -99,6 +205,7 @@ pub fn wake(
             break;
         };
 
+        clearTimedWait(thread_to_wake_up);
         if (conf.LOG_FUTEX)
             std.log.debug("futex wake {*}", .{thread_to_wake_up});
         proc.ready(thread_to_wake_up);
