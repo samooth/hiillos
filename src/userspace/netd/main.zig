@@ -77,6 +77,7 @@ var subnet_mask: abi.net.Ipv4 = fallback_mask;
 var gateway: abi.net.Ipv4 = abi.net.Ipv4.any;
 var dns_server: abi.net.Ipv4 = abi.net.Ipv4.any;
 var lease_secs: u32 = 0;
+var lease_acquired_ns: u128 = 0;
 var leased: bool = false;
 
 //
@@ -558,6 +559,7 @@ fn dhcpAcquire() bool {
             abi.net.Ipv4.any;
         dns_server = ack.dns orelse gateway;
         lease_secs = ack.lease_time orelse 0;
+        lease_acquired_ns = nowNanos();
         leased = true;
         log.info("DHCP lease: ip={f} mask={f} gateway={f} dns={f} lease={}s", .{
             local_ip,

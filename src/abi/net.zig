@@ -415,6 +415,21 @@ pub const dhcp = struct {
     pub const client_port = 68;
     pub const server_port = 67;
 
+    pub fn renewAtNs(acquired_ns: u128, lease_secs: u32) u128 {
+        if (lease_secs == 0) return 0;
+        return acquired_ns +| (@as(u128, lease_secs) * std.time.ns_per_s / 2);
+    }
+
+    pub fn rebindAtNs(acquired_ns: u128, lease_secs: u32) u128 {
+        if (lease_secs == 0) return 0;
+        return acquired_ns +| (@as(u128, lease_secs) * std.time.ns_per_s * 7 / 8);
+    }
+
+    pub fn expireAtNs(acquired_ns: u128, lease_secs: u32) u128 {
+        if (lease_secs == 0) return 0;
+        return acquired_ns +| (@as(u128, lease_secs) * std.time.ns_per_s);
+    }
+
     pub const fixed_header_len = 236;
     pub const cookie_offset = 236;
     pub const options_offset = 240;
@@ -1213,6 +1228,15 @@ test "host:port parsing for tcp URIs" {
     try std.testing.expectError(error.InvalidAddress, parseHostPort(":80"));
     try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:0"));
     try std.testing.expectError(error.InvalidAddress, parseHostPort("example.com:http"));
+}
+
+test "dhcp lease timers" {
+    try std.testing.expectEqual(@as(u128, 0), dhcp.renewAtNs(100, 0));
+    const a: u128 = 1_000;
+    const lease: u32 = 100;
+    try std.testing.expectEqual(a + 50 * std.time.ns_per_s, dhcp.renewAtNs(a, lease));
+    try std.testing.expectEqual(a + 87 * std.time.ns_per_s + (500 * std.time.ns_per_ms), dhcp.rebindAtNs(a, lease));
+    try std.testing.expectEqual(a + 100 * std.time.ns_per_s, dhcp.expireAtNs(a, lease));
 }
 
 test "socket send request helpers" {
