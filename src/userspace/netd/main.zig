@@ -897,6 +897,14 @@ const TcpOutgoing = struct {
     window: u16 = 0,
 };
 
+const TcpOooSlot = struct {
+    valid: bool = false,
+    seq: u32 = 0,
+    len: u16 = 0,
+    fin: bool = false,
+    data: [abi.net_tcp.default_mss]u8 = @splat(0),
+};
+
 const TcpSocket = struct {
     in_use: bool = false,
     state: TcpState = .closed,
@@ -927,12 +935,8 @@ const TcpSocket = struct {
     rto: abi.net_tcp.Rto = .{},
     time_wait_since_ns: u128 = 0,
 
-    // One-segment out-of-order buffer (bounded).
-    ooo_valid: bool = false,
-    ooo_seq: u32 = 0,
-    ooo_len: u16 = 0,
-    ooo_fin: bool = false,
-    ooo_data: [abi.net_tcp.default_mss]u8 = @splat(0),
+    // Bounded out-of-order buffer (small fixed slots).
+    ooo_slots: [4]TcpOooSlot = @splat(.{}),
 
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
@@ -958,10 +962,7 @@ const TcpSocket = struct {
         self.pending_retries = 0;
         self.rto = .{};
         self.time_wait_since_ns = 0;
-        self.ooo_valid = false;
-        self.ooo_seq = 0;
-        self.ooo_len = 0;
-        self.ooo_fin = false;
+        self.ooo_slots = @splat(.{});
         _ = self.wake_seq.fetchAdd(1, .release);
     }
 
@@ -1516,17 +1517,33 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         sock.pending_valid = false;
                     }
 
-                    // One-segment OOO buffer for future in-window segment.
+                    // Bounded OOO buffer for future in-window segments.
                     if (!action.accept_data and !action.accept_fin and !action.reset and
                         seg.header.seq != sock.rcv_nxt and
-                        !sock.ooo_valid and
                         abi.net_tcp.canBufferOoo(seg.header.seq, sock.rcv_nxt, tcpWindowLocked(sock), seg.payload.len))
                     {
-                        sock.ooo_valid = true;
-                        sock.ooo_seq = seg.header.seq;
-                        sock.ooo_len = @intCast(@min(seg.payload.len, sock.ooo_data.len));
-                        sock.ooo_fin = flags.fin;
-                        @memcpy(sock.ooo_data[0..sock.ooo_len], seg.payload[0..sock.ooo_len]);
+                        var exists = false;
+                        var free: ?*TcpOooSlot = null;
+                        for (&sock.ooo_slots) |*slot| {
+                            if (slot.valid) {
+                                if (slot.seq == seg.header.seq) {
+                                    exists = true;
+                                    break;
+                                }
+                            } else if (free == null) {
+                                free = slot;
+                            }
+                        }
+                        if (!exists) {
+                            if (free) |free_slot| {
+                                free_slot.* = .{};
+                                free_slot.valid = true;
+                                free_slot.seq = seg.header.seq;
+                                free_slot.len = @intCast(@min(seg.payload.len, free_slot.data.len));
+                                free_slot.fin = flags.fin;
+                                @memcpy(free_slot.data[0..free_slot.len], seg.payload[0..free_slot.len]);
+                            }
+                        }
                     }
 
                     if (action.accept_data) {
@@ -1538,21 +1555,30 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         sock.recv_eof = true;
                     }
 
-                    // Drain buffered OOO segment if it is now in-order.
-                    if (sock.ooo_valid and sock.ooo_seq == sock.rcv_nxt) {
-                        const ooo_len: usize = sock.ooo_len;
-                        const space2 = sock.recv_buf.len - sock.recv_count;
-                        const take2 = @min(space2, ooo_len);
-                        if (take2 > 0) {
-                            sock.recvPush(sock.ooo_data[0..take2]);
-                            sock.rcv_nxt +%= @intCast(take2);
+                    // Drain buffered OOO segments that are now in-order.
+                    var progressed = true;
+                    while (progressed) {
+                        progressed = false;
+                        for (&sock.ooo_slots) |*slot| {
+                            if (!slot.valid or slot.seq != sock.rcv_nxt) continue;
+                            const ooo_len: usize = slot.len;
+                            const space2 = sock.recv_buf.len - sock.recv_count;
+                            const take2 = @min(space2, ooo_len);
+                            if (take2 > 0) {
+                                sock.recvPush(slot.data[0..take2]);
+                                sock.rcv_nxt +%= @intCast(take2);
+                            }
+                            const fin_ok = !slot.fin or take2 == ooo_len;
+                            if (slot.fin and fin_ok) {
+                                sock.rcv_nxt +%= 1;
+                                sock.recv_eof = true;
+                            }
+                            if (take2 == ooo_len and fin_ok) {
+                                slot.valid = false;
+                                progressed = true;
+                                break;
+                            }
                         }
-                        const fin_ok = !sock.ooo_fin or take2 == ooo_len;
-                        if (sock.ooo_fin and fin_ok) {
-                            sock.rcv_nxt +%= 1;
-                            sock.recv_eof = true;
-                        }
-                        if (take2 == ooo_len and fin_ok) sock.ooo_valid = false;
                     }
 
                     sock.state = action.next;
