@@ -919,6 +919,16 @@ const TcpOooSlot = struct {
     data: [abi.net_tcp.default_mss]u8 = @splat(0),
 };
 
+const PendingSeg = struct {
+    valid: bool = false,
+    seq: u32 = 0,
+    len: usize = 0,
+    flags: abi.net.tcp.Flags = .{},
+    payload: [abi.net_tcp.default_mss]u8 = @splat(0),
+    last_ns: u128 = 0,
+    retries: u8 = 0,
+};
+
 const TcpSocket = struct {
     in_use: bool = false,
     state: TcpState = .closed,
@@ -938,14 +948,8 @@ const TcpSocket = struct {
     syn_ack_retries: u8 = 0,
     wake_seq: std.atomic.Value(u32) = .init(0),
 
-    // One in-flight segment for stop-and-wait retransmission.
-    pending_valid: bool = false,
-    pending_seq: u32 = 0,
-    pending_len: usize = 0, // payload bytes (SYN/FIN counted separately)
-    pending_flags: abi.net.tcp.Flags = .{},
-    pending_payload: [abi.net_tcp.default_mss]u8 = @splat(0),
-    pending_last_ns: u128 = 0,
-    pending_retries: u8 = 0,
+    // In-flight segments for retransmission (bounded sliding window).
+    pending: [2]PendingSeg = @splat(.{}),
     rto: abi.net_tcp.Rto = .{},
     time_wait_since_ns: u128 = 0,
     peer_mss: u16 = @intCast(abi.net_tcp.default_mss),
@@ -970,12 +974,7 @@ const TcpSocket = struct {
         self.state_since_ns = 0;
         self.last_syn_ack_ns = 0;
         self.syn_ack_retries = 0;
-        self.pending_valid = false;
-        self.pending_seq = 0;
-        self.pending_len = 0;
-        self.pending_flags = .{};
-        self.pending_last_ns = 0;
-        self.pending_retries = 0;
+        self.pending = @splat(.{});
         self.rto = .{};
         self.time_wait_since_ns = 0;
         self.peer_mss = @intCast(abi.net_tcp.default_mss);
@@ -1419,7 +1418,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     if (!flags.ack or abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
                         sock.recv_rst = true;
                         sock.state = .closed;
-                        sock.pending_valid = false;
+                        sock.pending[0].valid = false;
                     }
                 } else if (flags.ack and !abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
                     reply = .{
@@ -1438,10 +1437,10 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     if (abi.net_tcp.parseMssOption(seg.options)) |mss| {
                         sock.peer_mss = @max(@as(u16, 536), @min(mss, @as(u16, abi.net_tcp.default_mss)));
                     }
-                    if (sock.pending_valid and sock.pending_retries == 0 and sock.pending_last_ns != 0) {
-                        sock.rto.sample(nowNanos() -% sock.pending_last_ns);
+                    if (sock.pending[0].valid and sock.pending[0].retries == 0 and sock.pending[0].last_ns != 0) {
+                        sock.rto.sample(nowNanos() -% sock.pending[0].last_ns);
                     }
-                    sock.pending_valid = false;
+                    sock.pending[0].valid = false;
                     sock.state = .established;
                     reply = tcpAckReplyLocked(sock);
                 } else if (flags.syn and !flags.ack) {
@@ -1541,18 +1540,21 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 if (action.reset) {
                     sock.recv_rst = true;
                     sock.state = .closed;
-                    sock.pending_valid = false;
+                    sock.pending[0].valid = false;
                 } else {
                     if (action.accepted_ack) {
                         sock.snd_una = seg.header.ack;
                         sock.snd_wnd = seg.header.window;
                     }
-                    if (sock.pending_valid and sock.snd_una == sock.snd_nxt) {
-                        if (sock.pending_retries == 0 and sock.pending_last_ns != 0) {
-                            const now_rtt = nowNanos();
-                            sock.rto.sample(now_rtt -% sock.pending_last_ns);
+                    for (&sock.pending) |*p| {
+                        if (!p.valid) continue;
+                        const end = p.seq +% @as(u32, @intCast(p.len)) +% @as(u32, @intFromBool(p.flags.syn or p.flags.fin));
+                        if (end == sock.snd_una or !abi.net.tcp.seqBefore(sock.snd_una, end)) {
+                            if (p.retries == 0 and p.last_ns != 0) {
+                                sock.rto.sample(nowNanos() -% p.last_ns);
+                            }
+                            p.valid = false;
                         }
-                        sock.pending_valid = false;
                     }
 
                     // Bounded OOO buffer for future in-window segments.
@@ -1622,7 +1624,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     sock.state = action.next;
                     if (sock.state == .time_wait) {
                         sock.time_wait_since_ns = nowNanos();
-                        sock.pending_valid = false;
+                        sock.pending[0].valid = false;
                     }
                     if (action.send_ack) reply = tcpAckReplyLocked(sock);
                 }
@@ -1642,7 +1644,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 );
                 if (a.reset) {
                     sock.state = .closed;
-                    sock.pending_valid = false;
+                    sock.pending[0].valid = false;
                 } else if (a.send_ack) {
                     reply = tcpAckReplyLocked(sock);
                 }
@@ -1739,12 +1741,12 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
     {
         tcp_lock.lock();
         defer tcp_lock.unlock();
-        sock.pending_valid = true;
-        sock.pending_seq = seq;
-        sock.pending_len = 0;
-        sock.pending_flags = .{ .syn = true };
-        sock.pending_last_ns = nowNanos();
-        sock.pending_retries = 0;
+        sock.pending[0].valid = true;
+        sock.pending[0].seq = seq;
+        sock.pending[0].len = 0;
+        sock.pending[0].flags = .{ .syn = true };
+        sock.pending[0].last_ns = nowNanos();
+        sock.pending[0].retries = 0;
     }
 
     var mss_buf: [4]u8 = undefined;
@@ -1793,15 +1795,25 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         tcpWaitSock(sock, wakew, @max(win_deadline - noww, 1));
     }
 
-    // wait for previous data to be acked
+    // wait for a free pending slot (bounded multi-inflight queue)
     const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;
+    var slot_idx: usize = 0;
     while (true) {
         tcp_lock.lock();
-        const ok = sock.snd_una == sock.snd_nxt;
+        var found: ?usize = null;
+        for (&sock.pending, 0..) |*p, idx| {
+            if (!p.valid) {
+                found = idx;
+                break;
+            }
+        }
         const bad = sock.recv_rst or sock.state == .closed;
         const wake0 = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
-        if (ok) break;
+        if (found) |idx| {
+            slot_idx = idx;
+            break;
+        }
         if (bad) return error.ConnectionReset;
         const now0 = nowNanos();
         if (now0 >= ack_deadline0) return error.TimedOut;
@@ -1817,7 +1829,7 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         tcp_lock.lock();
         defer tcp_lock.unlock();
         if (!sock.in_use) return error.NotConnected;
-        if (sock.snd_una != sock.snd_nxt) return error.TimedOut;
+        if (sock.pending[slot_idx].valid) return error.TimedOut;
         if (sock.state != .established and sock.state != .close_wait) return error.NotConnected;
         local_port = sock.local_port;
         remote_port = sock.remote_port;
@@ -1842,22 +1854,23 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     {
         tcp_lock.lock();
         defer tcp_lock.unlock();
-        sock.pending_valid = true;
-        sock.pending_seq = seq;
-        sock.pending_len = chunk_len;
-        sock.pending_flags = .{ .ack = true, .psh = true };
-        @memcpy(sock.pending_payload[0..chunk_len], data[0..chunk_len]);
-        sock.pending_last_ns = nowNanos();
-        sock.pending_retries = 0;
+        sock.pending[slot_idx].valid = true;
+        sock.pending[slot_idx].seq = seq;
+        sock.pending[slot_idx].len = chunk_len;
+        sock.pending[slot_idx].flags = .{ .ack = true, .psh = true };
+        @memcpy(sock.pending[slot_idx].payload[0..chunk_len], data[0..chunk_len]);
+        sock.pending[slot_idx].last_ns = nowNanos();
+        sock.pending[slot_idx].retries = 0;
     }
 
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
 
-    // wait for ACK (simple stop-and-wait)
+    // wait for ACK of this segment
     const ack_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
+    const end_seq = seq +% @as(u32, @intCast(chunk_len));
     while (true) {
         tcp_lock.lock();
-        const done = sock.snd_una == sock.snd_nxt;
+        const done = !abi.net.tcp.seqBefore(sock.snd_una, end_seq) or sock.snd_una == end_seq;
         const bad = sock.recv_rst or sock.state == .closed;
         const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
@@ -1938,12 +1951,12 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
 
     if (send_fin) {
         tcp_lock.lock();
-        sock.pending_valid = true;
-        sock.pending_seq = seq;
-        sock.pending_len = 0;
-        sock.pending_flags = .{ .fin = true, .ack = true };
-        sock.pending_last_ns = nowNanos();
-        sock.pending_retries = 0;
+        sock.pending[0].valid = true;
+        sock.pending[0].seq = seq;
+        sock.pending[0].len = 0;
+        sock.pending[0].flags = .{ .fin = true, .ack = true };
+        sock.pending[0].last_ns = nowNanos();
+        sock.pending[0].retries = 0;
         tcp_lock.unlock();
         sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{}, &.{});
     }
@@ -1980,10 +1993,12 @@ fn tcpTimerMain() void {
                 const expire_at = s.time_wait_since_ns +| abi.net_tcp.time_wait_ns;
                 if (expire_at < next_ns) next_ns = expire_at;
             }
-            if (s.pending_valid and s.pending_last_ns != 0) {
-                const interval = s.rto.current();
-                const retransmit_at = s.pending_last_ns +| interval;
-                if (retransmit_at < next_ns) next_ns = retransmit_at;
+            for (&s.pending) |*p| {
+                if (p.valid and p.last_ns != 0) {
+                    const interval = s.rto.current();
+                    const retransmit_at = p.last_ns +| interval;
+                    if (retransmit_at < next_ns) next_ns = retransmit_at;
+                }
             }
         }
         for (&tcp_listeners) |*l| {
@@ -2036,36 +2051,37 @@ fn tcpTimerMain() void {
                 continue;
             }
 
-            if (s.pending_valid) {
+            for (&s.pending) |*p| {
+                if (!p.valid) continue;
                 switch (abi.net_tcp.retransmitAction(
                     now,
-                    s.pending_last_ns,
-                    s.pending_retries,
+                    p.last_ns,
+                    p.retries,
                     s.rto.current(),
                     abi.net_tcp.data_max_retries,
                 )) {
                     .none => {},
                     .retransmit => {
-                        s.pending_last_ns = now;
-                        s.pending_retries += 1;
+                        p.last_ns = now;
+                        p.retries += 1;
                         s.rto.backoff();
                         pending_data[pending_data_n] = .{
                             .out = .{
                                 .remote_ip = s.remote_ip,
                                 .local_port = s.local_port,
                                 .remote_port = s.remote_port,
-                                .seq = s.pending_seq,
+                                .seq = p.seq,
                                 .ack = s.rcv_nxt,
-                                .flags = s.pending_flags,
+                                .flags = p.flags,
                                 .window = tcpWindowLocked(s),
                             },
-                            .len = s.pending_len,
+                            .len = p.len,
                         };
-                        @memcpy(pending_data[pending_data_n].payload[0..s.pending_len], s.pending_payload[0..s.pending_len]);
+                        @memcpy(pending_data[pending_data_n].payload[0..p.len], p.payload[0..p.len]);
                         pending_data_n += 1;
                     },
                     .give_up => {
-                        s.pending_valid = false;
+                        p.valid = false;
                         s.recv_rst = true;
                         s.state = .closed;
                     },
