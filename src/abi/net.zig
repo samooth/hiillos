@@ -795,19 +795,29 @@ pub const tcp = struct {
     }
 
     pub fn write(out: []u8, header: Header, payload: []const u8) usize {
-        const len = min_header_len + payload.len;
+        return writeWithOptions(out, header, &.{}, payload);
+    }
+
+    pub fn writeWithOptions(out: []u8, header: Header, options: []const u8, payload: []const u8) usize {
+        const opts_padded = (options.len + 3) & ~@as(usize, 3);
+        const header_len = min_header_len + opts_padded;
+        std.debug.assert(header_len <= 60);
+        std.debug.assert(header_len % 4 == 0);
+        const len = header_len + payload.len;
         std.debug.assert(out.len >= len);
 
         writeU16(out, 0, header.src_port);
         writeU16(out, 2, header.dst_port);
         writeU32(out, 4, header.seq);
         writeU32(out, 8, header.ack);
-        out[12] = 5 << 4; // data offset, reserved
-        writeU16(out, 12, (5 << 12) | header.flags.toInt());
+        const data_offset_words: u16 = @intCast(header_len / 4);
+        writeU16(out, 12, (data_offset_words << 12) | header.flags.toInt());
         writeU16(out, 14, header.window);
         writeU16(out, 16, 0); // checksum
         writeU16(out, 18, header.urgent);
-        @memcpy(out[min_header_len..len], payload);
+        if (options.len > 0) @memcpy(out[min_header_len..][0..options.len], options);
+        if (opts_padded > options.len) @memset(out[min_header_len + options.len .. header_len], 0);
+        @memcpy(out[header_len..len], payload);
         return len;
     }
 

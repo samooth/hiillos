@@ -31,6 +31,14 @@ pub fn sendWindowLen(peer_window: u16, peer_mss: u16, pending_len: usize) usize 
     return @min(@min(wnd, mss), pending_len);
 }
 
+pub fn writeMssOption(out: *[4]u8, mss: u16) []const u8 {
+    out[0] = 2;
+    out[1] = 4;
+    out[2] = @intCast(mss >> 8);
+    out[3] = @truncate(mss);
+    return out[0..4];
+}
+
 pub fn parseMssOption(options: []const u8) ?u16 {
     var i: usize = 0;
     while (i < options.len) {
@@ -656,6 +664,12 @@ test "sendWindowLen: respects peer window and mss" {
     try std.testing.expectEqual(@as(usize, 536), sendWindowLen(4096, 536, 1000));
     try std.testing.expectEqual(@as(usize, 0), sendWindowLen(0, 1200, 100));
     try std.testing.expectEqual(@as(usize, 50), sendWindowLen(1000, 1200, 50));
+}
+
+test "mss option: round trip" {
+    var buf: [4]u8 = undefined;
+    const opt = writeMssOption(&buf, 1200);
+    try std.testing.expectEqual(@as(?u16, 1200), parseMssOption(opt));
 }
 
 test "mss option: parses common layouts" {

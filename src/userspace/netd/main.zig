@@ -1287,19 +1287,21 @@ fn sendTcpPacketMac(
     ack: u32,
     flags: abi.net.tcp.Flags,
     window: u16,
+    options: []const u8,
     payload: []const u8,
 ) void {
     var buf: [abi.net.max_frame]u8 = undefined;
-    const total = abi.net.tcp.min_header_len + payload.len;
+    const opts_padded = (options.len + 3) & ~@as(usize, 3);
+    const total = abi.net.tcp.min_header_len + opts_padded + payload.len;
     if (total > buf.len) return;
-    _ = abi.net.tcp.write(buf[0..total], .{
+    _ = abi.net.tcp.writeWithOptions(buf[0..total], .{
         .src_port = local_port,
         .dst_port = remote_port,
         .seq = seq,
         .ack = ack,
         .flags = flags,
         .window = window,
-    }, payload);
+    }, options, payload);
     abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip);
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
 }
@@ -1312,13 +1314,19 @@ fn sendTcpPacket(
     ack: u32,
     flags: abi.net.tcp.Flags,
     window: u16,
+    options: []const u8,
     payload: []const u8,
 ) void {
     const dst_mac = routeMac(remote_ip) orelse return;
-    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, flags, window, payload);
+    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, flags, window, options, payload);
 }
 
 fn sendTcpOutgoing(reply: TcpOutgoing) void {
+    var mss_buf: [4]u8 = undefined;
+    const opts: []const u8 = if (reply.flags.syn and !reply.flags.ack)
+        abi.net_tcp.writeMssOption(&mss_buf, @intCast(abi.net_tcp.default_mss))
+    else
+        &.{};
     sendTcpPacket(
         reply.remote_ip,
         reply.local_port,
@@ -1327,6 +1335,7 @@ fn sendTcpOutgoing(reply: TcpOutgoing) void {
         reply.ack,
         reply.flags,
         reply.window,
+        opts,
         &.{},
     );
 }
@@ -1371,6 +1380,7 @@ fn sendTcpReset(
         ack,
         .{ .rst = true, .ack = ack_flag },
         0,
+        &.{},
         &.{},
     );
 }
@@ -1723,7 +1733,9 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
         sock.pending_retries = 0;
     }
 
-    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, 0, .{ .syn = true }, window, &.{});
+    var mss_buf: [4]u8 = undefined;
+    const syn_opts = abi.net_tcp.writeMssOption(&mss_buf, @intCast(abi.net_tcp.default_mss));
+    sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, 0, .{ .syn = true }, window, syn_opts, &.{});
 
     const deadline = nowNanos() + 3000 * std.time.ns_per_ms;
     while (true) {
@@ -1915,7 +1927,7 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
         sock.pending_last_ns = nowNanos();
         sock.pending_retries = 0;
         tcp_lock.unlock();
-        sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{});
+        sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{}, &.{});
     }
 
     const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
@@ -2076,6 +2088,11 @@ fn tcpTimerMain() void {
         if (reaped > 0) log.info("tcp reaped {} stale syn_received socket(s)", .{reaped});
         for (pending[0..pending_n]) |reply| sendTcpOutgoing(reply);
         for (pending_data[0..pending_data_n]) |pd| {
+            var mss_buf2: [4]u8 = undefined;
+            const opts: []const u8 = if (pd.out.flags.syn and !pd.out.flags.ack)
+                abi.net_tcp.writeMssOption(&mss_buf2, @intCast(abi.net_tcp.default_mss))
+            else
+                &.{};
             sendTcpPacket(
                 pd.out.remote_ip,
                 pd.out.local_port,
@@ -2084,6 +2101,7 @@ fn tcpTimerMain() void {
                 pd.out.ack,
                 pd.out.flags,
                 pd.out.window,
+                opts,
                 pd.payload[0..pd.len],
             );
         }
