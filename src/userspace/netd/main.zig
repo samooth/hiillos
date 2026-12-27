@@ -889,6 +889,7 @@ const TcpSocket = struct {
     pending_payload: [1200]u8 = @splat(0),
     pending_last_ns: u128 = 0,
     pending_retries: u8 = 0,
+    time_wait_since_ns: u128 = 0,
 
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
@@ -912,6 +913,7 @@ const TcpSocket = struct {
         self.pending_flags = .{};
         self.pending_last_ns = 0;
         self.pending_retries = 0;
+        self.time_wait_since_ns = 0;
         _ = self.wake_seq.fetchAdd(1, .release);
     }
 
@@ -1463,7 +1465,31 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         sock.recv_eof = true;
                     }
                     sock.state = action.next;
+                    if (sock.state == .time_wait) {
+                        sock.time_wait_since_ns = nowNanos();
+                        sock.pending_valid = false;
+                    }
                     if (action.send_ack) reply = tcpAckReplyLocked(sock);
+                }
+            },
+            .time_wait => {
+                // Absorb; model keeps state in time_wait. Send ACK for in-window segments.
+                const a = abi.net_tcp.onSynchronizedSegment(
+                    .time_wait,
+                    flags,
+                    seg.header.seq,
+                    seg.header.ack,
+                    sock.snd_una,
+                    sock.snd_nxt,
+                    sock.rcv_nxt,
+                    seg.payload.len,
+                    sock.recv_buf.len - sock.recv_count,
+                );
+                if (a.reset) {
+                    sock.state = .closed;
+                    sock.pending_valid = false;
+                } else if (a.send_ack) {
+                    reply = tcpAckReplyLocked(sock);
                 }
             },
             .closed, .listen => {},
@@ -1675,11 +1701,11 @@ fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.Socke
             var resp: abi.net.SocketProtocol.RecvResponse = .{};
             const n = sock.recvPop(resp.data[0..limit]);
             resp.len = @intCast(n);
-            resp.eof = (sock.recv_count == 0 and (sock.recv_eof or sock.state == .close_wait or sock.state == .closed));
+            resp.eof = (sock.recv_count == 0 and (sock.recv_eof or sock.state == .close_wait or sock.state == .closed or sock.state == .time_wait));
             tcp_lock.unlock();
             return resp;
         }
-        const eof = sock.recv_eof or sock.state == .close_wait or sock.state == .closed;
+        const eof = sock.recv_eof or sock.state == .close_wait or sock.state == .closed or sock.state == .time_wait;
         const rst = sock.recv_rst;
         const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
@@ -1741,7 +1767,7 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
     const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
     while (true) {
         tcp_lock.lock();
-        const done = !sock.in_use or sock.state == .closed or sock.recv_rst or sock.state == .fin_wait_2;
+        const done = !sock.in_use or sock.state == .closed or sock.recv_rst or sock.state == .fin_wait_2 or sock.state == .time_wait;
         const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (done) break;
@@ -1758,11 +1784,21 @@ fn tcpTimerMain() void {
 
         tcp_lock.lock();
         for (&tcp_sockets) |*s| {
-            if (!s.in_use or s.state != .syn_received) continue;
-            const retransmit_at = s.last_syn_ack_ns +| abi.net_tcp.syn_ack_retransmit_interval_ns;
-            const expire_at = s.state_since_ns +| abi.net_tcp.syn_received_timeout_ns;
-            if (retransmit_at < next_ns) next_ns = retransmit_at;
-            if (expire_at < next_ns) next_ns = expire_at;
+            if (!s.in_use) continue;
+            if (s.state == .syn_received) {
+                const retransmit_at = s.last_syn_ack_ns +| abi.net_tcp.syn_ack_retransmit_interval_ns;
+                const expire_at = s.state_since_ns +| abi.net_tcp.syn_received_timeout_ns;
+                if (retransmit_at < next_ns) next_ns = retransmit_at;
+                if (expire_at < next_ns) next_ns = expire_at;
+            }
+            if (s.state == .time_wait and s.time_wait_since_ns != 0) {
+                const expire_at = s.time_wait_since_ns +| abi.net_tcp.time_wait_ns;
+                if (expire_at < next_ns) next_ns = expire_at;
+            }
+            if (s.pending_valid and s.pending_last_ns != 0) {
+                const retransmit_at = s.pending_last_ns +| abi.net_tcp.data_retransmit_interval_ns;
+                if (retransmit_at < next_ns) next_ns = retransmit_at;
+            }
         }
         for (&tcp_listeners) |*l| {
             if (!l.in_use) continue;
@@ -1804,6 +1840,12 @@ fn tcpTimerMain() void {
                     s.syn_ack_retries += 1;
                     pending[pending_n] = tcpSynAckReplyLocked(s);
                     pending_n += 1;
+                }
+                continue;
+            }
+            if (s.state == .time_wait) {
+                if (abi.net_tcp.shouldExpireTimeWait(now, s.time_wait_since_ns)) {
+                    s.resetFields();
                 }
                 continue;
             }

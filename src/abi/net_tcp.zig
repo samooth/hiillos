@@ -11,6 +11,7 @@ pub const State = enum(u8) {
     fin_wait_1,
     fin_wait_2,
     last_ack,
+    time_wait,
 };
 
 /// Passive handshake timeout and SYN-ACK retransmission policy.
@@ -40,6 +41,20 @@ pub fn retransmitAction(
     if (now -% last_sent < interval_ns) return .none;
     if (retries >= max_retries) return .give_up;
     return .retransmit;
+}
+
+pub fn shouldEnterTimeWait(state: State) bool {
+    return state == .time_wait;
+}
+
+pub fn shouldExpireTimeWait(now: u128, entered_ns: u128) bool {
+    return entered_ns != 0 and now -% entered_ns >= time_wait_ns;
+}
+
+pub fn rtoBackoffNs(base_interval_ns: u128, retries: u8) u128 {
+    // Exponential backoff (cap at 8x) for simple RTO behavior.
+    const shift: u3 = @intCast(@min(@as(u8, retries), @as(u8, 3)));
+    return base_interval_ns * (@as(u128, 1) << shift);
 }
 
 pub fn isValidSyn(flags: net.tcp.Flags) bool {
@@ -169,7 +184,7 @@ pub fn onSynchronizedSegment(
     recv_space: usize,
 ) SegmentAction {
     switch (state) {
-        .established, .close_wait, .fin_wait_1, .fin_wait_2, .last_ack => {},
+        .established, .close_wait, .fin_wait_1, .fin_wait_2, .last_ack, .time_wait => {},
         else => return .{ .next = state },
     }
 
@@ -222,13 +237,22 @@ pub fn onSynchronizedSegment(
             action.send_ack = true;
             action.next = switch (action.next) {
                 .established => .close_wait,
-                .fin_wait_1 => .last_ack,
-                .fin_wait_2 => .closed,
+                .fin_wait_1 => if (accepted_ack and ack == snd_nxt) .time_wait else .last_ack,
+                .fin_wait_2 => .time_wait,
                 else => action.next,
             };
         } else {
             action.send_ack = true;
         }
+    }
+
+    // TIME_WAIT absorbs stray segments by ACKing (caller may ignore).
+    if (state == .time_wait) {
+        action.send_ack = true;
+        action.accept_data = false;
+        action.data_len = 0;
+        action.accept_fin = false;
+        action.next = .time_wait;
     }
 
     return action;
@@ -485,10 +509,11 @@ test "synchronized: fin_wait_1 ack of fin moves to fin_wait_2" {
     try std.testing.expectEqual(State.fin_wait_2, a.next);
 }
 
-test "synchronized: fin_wait_1 fin+ack of fin closes" {
+test "synchronized: fin_wait_1 fin+ack of fin enters time_wait" {
     const a = onSynchronizedSegment(.fin_wait_1, .{ .ack = true, .fin = true }, 10, 6, 5, 6, 10, 0, 100);
     try std.testing.expect(a.accept_fin);
-    try std.testing.expectEqual(State.closed, a.next);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.time_wait, a.next);
 }
 
 test "synchronized: fin_wait_1 fin without ack of fin moves to last_ack" {
@@ -497,10 +522,11 @@ test "synchronized: fin_wait_1 fin without ack of fin moves to last_ack" {
     try std.testing.expectEqual(State.last_ack, a.next);
 }
 
-test "synchronized: fin_wait_2 fin closes" {
+test "synchronized: fin_wait_2 fin enters time_wait" {
     const a = onSynchronizedSegment(.fin_wait_2, .{ .ack = true, .fin = true }, 10, 6, 5, 6, 10, 0, 100);
     try std.testing.expect(a.accept_fin);
-    try std.testing.expectEqual(State.closed, a.next);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expectEqual(State.time_wait, a.next);
 }
 
 test "synchronized: last_ack ack of fin closes" {
@@ -545,4 +571,44 @@ test "timer: retransmitAction boundaries" {
 test "timer: time_wait constant is bounded" {
     try std.testing.expect(time_wait_ns > 0);
     try std.testing.expect(time_wait_ns <= 60 * std.time.ns_per_s);
+}
+
+test "timer: time_wait expiry" {
+    try std.testing.expect(!shouldExpireTimeWait(100, 0));
+    try std.testing.expect(!shouldExpireTimeWait(100, 100));
+    try std.testing.expect(!shouldExpireTimeWait(100 + time_wait_ns - 1, 100));
+    try std.testing.expect(shouldExpireTimeWait(100 + time_wait_ns, 100));
+}
+
+test "timer: rto backoff caps" {
+    try std.testing.expectEqual(@as(u128, 100), rtoBackoffNs(100, 0));
+    try std.testing.expectEqual(@as(u128, 200), rtoBackoffNs(100, 1));
+    try std.testing.expectEqual(@as(u128, 400), rtoBackoffNs(100, 2));
+    try std.testing.expectEqual(@as(u128, 800), rtoBackoffNs(100, 3));
+    try std.testing.expectEqual(@as(u128, 800), rtoBackoffNs(100, 9));
+}
+
+test "synchronized: time_wait acking stays in time_wait" {
+    const a = onSynchronizedSegment(.time_wait, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expect(a.send_ack);
+    try std.testing.expect(!a.accept_data);
+    try std.testing.expect(!a.accept_fin);
+    try std.testing.expectEqual(State.time_wait, a.next);
+}
+
+test "synchronized: fin_wait_1 fin loss recovery path (ack then fin)" {
+    // ACK of our FIN arrives first -> fin_wait_2
+    const a1 = onSynchronizedSegment(.fin_wait_1, .{ .ack = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expectEqual(State.fin_wait_2, a1.next);
+    // peer FIN arrives later -> time_wait
+    const a2 = onSynchronizedSegment(a1.next, .{ .ack = true, .fin = true }, 10, 6, 5, 6, 10, 0, 100);
+    try std.testing.expect(a2.accept_fin);
+    try std.testing.expectEqual(State.time_wait, a2.next);
+}
+
+test "synchronized: fin_wait_1 ack that does not ack our fin stays fin_wait_1" {
+    // Peer ACK is acceptable (acks previous data) but does not ack our FIN (ack < snd_nxt).
+    const a = onSynchronizedSegment(.fin_wait_1, .{ .ack = true }, 10, 5, 5, 6, 10, 0, 100);
+    try std.testing.expect(a.accepted_ack);
+    try std.testing.expectEqual(State.fin_wait_1, a.next);
 }
