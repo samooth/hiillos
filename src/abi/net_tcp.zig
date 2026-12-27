@@ -146,6 +146,33 @@ pub fn rtoBackoffNs(base_interval_ns: u128, retries: u8) u128 {
     return base_interval_ns * (@as(u128, 1) << shift);
 }
 
+pub const Congestion = struct {
+    cwnd: u32 = default_mss,
+    ssthresh: u32 = 64 * 1024,
+
+    pub fn onAck(self: *Congestion, mss: u16) void {
+        const m = @max(@as(u32, 1), @as(u32, mss));
+        if (self.cwnd < self.ssthresh) {
+            // slow start
+            self.cwnd = @min(self.cwnd +| m, 256 * 1024);
+        } else {
+            // congestion avoidance (additive increase)
+            const inc = @max(@as(u32, 1), (m * m) / @max(self.cwnd, 1));
+            self.cwnd = @min(self.cwnd +| inc, 256 * 1024);
+        }
+    }
+
+    pub fn onLoss(self: *Congestion, mss: u16) void {
+        const m = @max(@as(u32, 1), @as(u32, mss));
+        self.ssthresh = @max(self.cwnd / 2, 2 * m);
+        self.cwnd = @max(m, self.ssthresh);
+    }
+
+    pub fn window(self: *const Congestion) u32 {
+        return self.cwnd;
+    }
+};
+
 pub const Rto = struct {
     srtt_ns: ?u128 = null,
     rttvar_ns: u128 = 0,
@@ -836,6 +863,23 @@ test "ooo helper: accepts single future in-window segment" {
     try std.testing.expect(!canBufferOoo(2000, 100, 1000, 10)); // outside window
     try std.testing.expect(!canBufferOoo(1090, 100, 1000, 20)); // does not fit
     try std.testing.expect(canBufferOoo(990, 100, 1000, 10));
+}
+
+test "congestion: slow start then avoidance and loss" {
+    var c = Congestion{ .cwnd = 1000, .ssthresh = 4000 };
+    c.onAck(1000); // slow start
+    try std.testing.expectEqual(@as(u32, 2000), c.cwnd);
+    c.onAck(1000);
+    try std.testing.expectEqual(@as(u32, 3000), c.cwnd);
+    c.onAck(1000);
+    try std.testing.expectEqual(@as(u32, 4000), c.cwnd);
+    c.onAck(1000); // avoidance
+    try std.testing.expect(c.cwnd > 4000);
+    const before = c.cwnd;
+    c.onLoss(1000);
+    try std.testing.expect(c.ssthresh >= 2000);
+    try std.testing.expect(c.cwnd <= before);
+    try std.testing.expect(c.cwnd >= 1000);
 }
 
 test "ooo helper: window boundary/saturation cases" {

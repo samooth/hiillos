@@ -1029,6 +1029,7 @@ const TcpSocket = struct {
     // In-flight segments for retransmission (bounded sliding window).
     pending: [2]PendingSeg = @splat(.{}),
     rto: abi.net_tcp.Rto = .{},
+    cc: abi.net_tcp.Congestion = .{},
     time_wait_since_ns: u128 = 0,
     peer_mss: u16 = @intCast(abi.net_tcp.default_mss),
     snd_wnd: u16 = 0,
@@ -1054,6 +1055,7 @@ const TcpSocket = struct {
         self.syn_ack_retries = 0;
         self.pending = @splat(.{});
         self.rto = .{};
+        self.cc = .{};
         self.time_wait_since_ns = 0;
         self.peer_mss = @intCast(abi.net_tcp.default_mss);
         self.snd_wnd = 0;
@@ -1631,6 +1633,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                             if (p.retries == 0 and p.last_ns != 0) {
                                 sock.rto.sample(nowNanos() -% p.last_ns);
                             }
+                            if (p.len > 0) sock.cc.onAck(sock.peer_mss);
                             p.valid = false;
                         }
                     }
@@ -1859,11 +1862,13 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         const snd_wnd: u16 = sock.snd_wnd;
         const snd_una = sock.snd_una;
         const snd_nxt = sock.snd_nxt;
+        const cwnd: u32 = sock.cc.window();
         const bad = sock.recv_rst or sock.state == .closed;
         const wakew = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (bad) return error.ConnectionReset;
-        const allowed = abi.net_tcp.sendAllowed(snd_una, snd_nxt, snd_wnd, peer_mss, data.len);
+        const eff_wnd: u16 = @intCast(@min(@as(u32, snd_wnd), @min(cwnd, @as(u32, std.math.maxInt(u16)))));
+        const allowed = abi.net_tcp.sendAllowed(snd_una, snd_nxt, eff_wnd, peer_mss, data.len);
         if (allowed > 0) {
             chunk_len = allowed;
             break;
@@ -2186,6 +2191,7 @@ fn tcpTimerMain() void {
                         p.last_ns = now;
                         p.retries += 1;
                         s.rto.backoff();
+                        s.cc.onLoss(s.peer_mss);
                         pending_data[pending_data_n] = .{
                             .out = .{
                                 .remote_ip = s.remote_ip,
@@ -2202,6 +2208,7 @@ fn tcpTimerMain() void {
                         pending_data_n += 1;
                     },
                     .give_up => {
+                        s.cc.onLoss(s.peer_mss);
                         p.valid = false;
                         s.recv_rst = true;
                         s.state = .closed;
