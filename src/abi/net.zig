@@ -430,6 +430,16 @@ pub const dhcp = struct {
         return acquired_ns +| (@as(u128, lease_secs) * std.time.ns_per_s);
     }
 
+    pub const LeaseAction = enum { none, renew, rebind, expire };
+
+    pub fn nextLeaseAction(acquired_ns: u128, lease_secs: u32, now: u128) LeaseAction {
+        if (lease_secs == 0 or acquired_ns == 0) return .none;
+        if (now >= expireAtNs(acquired_ns, lease_secs)) return .expire;
+        if (now >= rebindAtNs(acquired_ns, lease_secs)) return .rebind;
+        if (now >= renewAtNs(acquired_ns, lease_secs)) return .renew;
+        return .none;
+    }
+
     pub const fixed_header_len = 236;
     pub const cookie_offset = 236;
     pub const options_offset = 240;
@@ -1237,6 +1247,12 @@ test "dhcp lease timers" {
     try std.testing.expectEqual(a + 50 * std.time.ns_per_s, dhcp.renewAtNs(a, lease));
     try std.testing.expectEqual(a + 87 * std.time.ns_per_s + (500 * std.time.ns_per_ms), dhcp.rebindAtNs(a, lease));
     try std.testing.expectEqual(a + 100 * std.time.ns_per_s, dhcp.expireAtNs(a, lease));
+
+    try std.testing.expectEqual(dhcp.LeaseAction.none, dhcp.nextLeaseAction(a, lease, a + 10 * std.time.ns_per_s));
+    try std.testing.expectEqual(dhcp.LeaseAction.renew, dhcp.nextLeaseAction(a, lease, a + 50 * std.time.ns_per_s));
+    try std.testing.expectEqual(dhcp.LeaseAction.rebind, dhcp.nextLeaseAction(a, lease, a + 88 * std.time.ns_per_s));
+    try std.testing.expectEqual(dhcp.LeaseAction.expire, dhcp.nextLeaseAction(a, lease, a + 100 * std.time.ns_per_s));
+    try std.testing.expectEqual(dhcp.LeaseAction.none, dhcp.nextLeaseAction(0, lease, a));
 }
 
 test "socket send request helpers" {

@@ -78,6 +78,7 @@ var gateway: abi.net.Ipv4 = abi.net.Ipv4.any;
 var dns_server: abi.net.Ipv4 = abi.net.Ipv4.any;
 var lease_secs: u32 = 0;
 var lease_acquired_ns: u128 = 0;
+var dhcp_renew_attempt_ns: u128 = 0;
 var leased: bool = false;
 
 //
@@ -2020,6 +2021,21 @@ fn tcpTimerMain() void {
             }
         }
         tcp_lock.unlock();
+
+        // DHCP lease renew/rebind/expire (best-effort)
+        if (leased and lease_secs != 0) {
+            const action = abi.net.dhcp.nextLeaseAction(lease_acquired_ns, lease_secs, now0);
+            if (action != .none and now0 -% dhcp_renew_attempt_ns > 30 * std.time.ns_per_s) {
+                dhcp_renew_attempt_ns = now0;
+                log.info("dhcp: lease action {s}", .{@tagName(action)});
+                if (action == .expire) {
+                    leased = false;
+                    ready = false;
+                } else {
+                    _ = dhcpAcquire();
+                }
+            }
+        }
 
         if (next_ns > now0) sleepNanos(next_ns - now0);
         const now = nowNanos();
