@@ -935,6 +935,7 @@ const TcpSocket = struct {
     rto: abi.net_tcp.Rto = .{},
     time_wait_since_ns: u128 = 0,
     peer_mss: u16 = @intCast(abi.net_tcp.default_mss),
+    snd_wnd: u16 = 0,
 
     // Bounded out-of-order buffer (small fixed slots).
     ooo_slots: [4]TcpOooSlot = @splat(.{}),
@@ -964,6 +965,7 @@ const TcpSocket = struct {
         self.rto = .{};
         self.time_wait_since_ns = 0;
         self.peer_mss = @intCast(abi.net_tcp.default_mss);
+        self.snd_wnd = 0;
         self.ooo_slots = @splat(.{});
         _ = self.wake_seq.fetchAdd(1, .release);
     }
@@ -1408,6 +1410,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 } else if (flags.syn and flags.ack) {
                     sock.rcv_nxt = seg.header.seq +% 1;
                     sock.snd_una = seg.header.ack;
+                    sock.snd_wnd = seg.header.window;
                     if (abi.net_tcp.parseMssOption(seg.options)) |mss| {
                         sock.peer_mss = @max(@as(u16, 536), @min(mss, @as(u16, abi.net_tcp.default_mss)));
                     }
@@ -1516,7 +1519,10 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     sock.state = .closed;
                     sock.pending_valid = false;
                 } else {
-                    if (action.accepted_ack) sock.snd_una = seg.header.ack;
+                    if (action.accepted_ack) {
+                        sock.snd_una = seg.header.ack;
+                        sock.snd_wnd = seg.header.window;
+                    }
                     if (sock.pending_valid and sock.snd_una == sock.snd_nxt) {
                         if (sock.pending_retries == 0 and sock.pending_last_ns != 0) {
                             const now_rtt = nowNanos();
@@ -1739,10 +1745,23 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     const remote_ip = sock.remote_ip;
     const dst_mac = routeMac(remote_ip) orelse return error.NotFound;
 
-    tcp_lock.lock();
-    const peer_mss: usize = @intCast(sock.peer_mss);
-    tcp_lock.unlock();
-    const chunk_len: usize = @min(data.len, @min(peer_mss, abi.net_tcp.default_mss));
+    const win_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
+    var peer_mss: usize = abi.net_tcp.default_mss;
+    var snd_wnd: usize = 0;
+    while (true) {
+        tcp_lock.lock();
+        peer_mss = @intCast(sock.peer_mss);
+        snd_wnd = sock.snd_wnd;
+        const bad = sock.recv_rst or sock.state == .closed;
+        const wakew = sock.wake_seq.load(.acquire);
+        tcp_lock.unlock();
+        if (bad) return error.ConnectionReset;
+        if (snd_wnd > 0) break;
+        const noww = nowNanos();
+        if (noww >= win_deadline) return error.TimedOut;
+        tcpWaitSock(sock, wakew, @max(win_deadline - noww, 1));
+    }
+    const chunk_len: usize = abi.net_tcp.sendWindowLen(@intCast(@min(snd_wnd, @as(usize, std.math.maxInt(u16)))), @intCast(@min(peer_mss, @as(usize, std.math.maxInt(u16)))), data.len);
 
     // wait for previous data to be acked
     const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;

@@ -25,6 +25,12 @@ pub const data_max_retries: u8 = 6;
 pub const time_wait_ns: u128 = 2 * std.time.ns_per_s;
 pub const default_mss: usize = 1200;
 
+pub fn sendWindowLen(peer_window: u16, peer_mss: u16, pending_len: usize) usize {
+    const wnd: usize = peer_window;
+    const mss: usize = @max(@as(usize, 1), peer_mss);
+    return @min(@min(wnd, mss), pending_len);
+}
+
 pub fn parseMssOption(options: []const u8) ?u16 {
     var i: usize = 0;
     while (i < options.len) {
@@ -643,6 +649,13 @@ test "timer: time_wait constant is bounded" {
 test "mss: default is bounded for ethernet frame" {
     try std.testing.expect(default_mss > 0);
     try std.testing.expect(default_mss <= 1460);
+}
+
+test "sendWindowLen: respects peer window and mss" {
+    try std.testing.expectEqual(@as(usize, 100), sendWindowLen(100, 1200, 500));
+    try std.testing.expectEqual(@as(usize, 536), sendWindowLen(4096, 536, 1000));
+    try std.testing.expectEqual(@as(usize, 0), sendWindowLen(0, 1200, 100));
+    try std.testing.expectEqual(@as(usize, 50), sendWindowLen(1000, 1200, 50));
 }
 
 test "mss option: parses common layouts" {
