@@ -822,6 +822,7 @@ const TcpSocket = struct {
     state_since_ns: u128 = 0,
     last_syn_ack_ns: u128 = 0,
     syn_ack_retries: u8 = 0,
+    wake_seq: std.atomic.Value(u32) = .init(0),
 
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
@@ -839,6 +840,7 @@ const TcpSocket = struct {
         self.state_since_ns = 0;
         self.last_syn_ack_ns = 0;
         self.syn_ack_retries = 0;
+        _ = self.wake_seq.fetchAdd(1, .release);
     }
 
     fn recvPush(self: *TcpSocket, data: []const u8) void {
@@ -925,6 +927,12 @@ fn tcpRelease(sock: *TcpSocket) void {
 
 const max_tcp_listeners = 4;
 const tcp_accept_backlog = 4;
+const tcp_accept_waiters_max = 4;
+
+const AcceptWaiter = struct {
+    in_use: bool = false,
+    reply: abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = .{},
+};
 
 const TcpListener = struct {
     in_use: bool = false,
@@ -933,6 +941,8 @@ const TcpListener = struct {
     accept_queue: [tcp_accept_backlog]?*TcpSocket = @splat(null),
     accept_head: usize = 0,
     accept_count: usize = 0,
+    accept_waiters: [tcp_accept_waiters_max]AcceptWaiter = @splat(.{}),
+    wake_seq: std.atomic.Value(u32) = .init(0),
 
     fn resetLocked(self: *TcpListener) void {
         self.in_use = false;
@@ -941,6 +951,8 @@ const TcpListener = struct {
         self.accept_queue = @splat(null);
         self.accept_head = 0;
         self.accept_count = 0;
+        self.accept_waiters = @splat(.{});
+        _ = self.wake_seq.fetchAdd(1, .release);
     }
 
     fn pushLocked(self: *TcpListener, sock: *TcpSocket) bool {
@@ -988,6 +1000,29 @@ fn tcpListenAlloc(port: u16) ?*TcpListener {
         }
     }
     return null;
+}
+
+fn tcpWakeSock(sock: *TcpSocket) void {
+    _ = sock.wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&sock.wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn tcpWakeSockTick(sock: *TcpSocket) void {
+    // Wake without changing seq: lets deadline loops re-check timeouts.
+    abi.sys.futexWake(&sock.wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn tcpWaitSock(sock: *TcpSocket, expected: u32) void {
+    abi.sys.futexWait(&sock.wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+}
+
+fn tcpWakeListener(listener: *TcpListener) void {
+    _ = listener.wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&listener.wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn tcpWakeListenerTick(listener: *TcpListener) void {
+    abi.sys.futexWake(&listener.wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
 fn tcpListenerRelease(listener: *TcpListener) void {
@@ -1307,6 +1342,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
             .closed, .listen => {},
         }
         tcp_lock.unlock();
+        tcpWakeSock(sock);
 
         if (reply) |r| sendTcpOutgoing(r);
         return;
@@ -1386,17 +1422,18 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
 
     sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, 0, .{ .syn = true }, window, &.{});
 
-    var waited: u32 = 0;
-    while (waited < 3000) : (waited += 10) {
-        {
-            tcp_lock.lock();
-            defer tcp_lock.unlock();
-            if (sock.state == .established) return;
-            if (sock.recv_rst or sock.state == .closed) return error.ConnectionRefused;
-        }
-        sleepNanos(10 * std.time.ns_per_ms);
+    const deadline = nowNanos() + 3000 * std.time.ns_per_ms;
+    while (true) {
+        tcp_lock.lock();
+        const st = sock.state;
+        const rst = sock.recv_rst;
+        const wake = sock.wake_seq.load(.acquire);
+        tcp_lock.unlock();
+        if (st == .established) return;
+        if (rst or st == .closed) return error.ConnectionRefused;
+        if (nowNanos() >= deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake);
     }
-    return error.TimedOut;
 }
 
 fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
@@ -1407,15 +1444,17 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     const chunk_len: usize = @min(data.len, 1200);
 
     // wait for previous data to be acked
-    var waited0: u32 = 0;
-    while (waited0 < 3000) : (waited0 += 10) {
+    const ack_deadline0 = nowNanos() + 3000 * std.time.ns_per_ms;
+    while (true) {
         tcp_lock.lock();
         const ok = sock.snd_una == sock.snd_nxt;
         const bad = sock.recv_rst or sock.state == .closed;
+        const wake0 = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (ok) break;
         if (bad) return error.ConnectionReset;
-        sleepNanos(10 * std.time.ns_per_ms);
+        if (nowNanos() >= ack_deadline0) return error.TimedOut;
+        tcpWaitSock(sock, wake0);
     }
 
     var local_port: u16 = undefined;
@@ -1451,25 +1490,26 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
 
     // wait for ACK (simple stop-and-wait)
-    var waited: u32 = 0;
-    while (waited < 3000) : (waited += 10) {
+    const ack_deadline = nowNanos() + 3000 * std.time.ns_per_ms;
+    while (true) {
         tcp_lock.lock();
         const done = sock.snd_una == sock.snd_nxt;
         const bad = sock.recv_rst or sock.state == .closed;
+        const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (done) return @intCast(chunk_len);
         if (bad) return error.ConnectionReset;
-        sleepNanos(10 * std.time.ns_per_ms);
+        if (nowNanos() >= ack_deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake);
     }
-    return error.TimedOut;
 }
 
 fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.SocketProtocol.RecvResponse {
     var limit = max_len;
     if (limit > abi.net.SocketProtocol.max_chunk) limit = abi.net.SocketProtocol.max_chunk;
 
-    var waited: u32 = 0;
-    while (waited < 5000) : (waited += 10) {
+    const deadline = nowNanos() + 5000 * std.time.ns_per_ms;
+    while (true) {
         tcp_lock.lock();
         if (!sock.in_use) {
             tcp_lock.unlock();
@@ -1485,12 +1525,13 @@ fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.Socke
         }
         const eof = sock.recv_eof or sock.state == .close_wait or sock.state == .closed;
         const rst = sock.recv_rst;
+        const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (rst) return error.ConnectionReset;
         if (eof) return .{ .len = 0, .eof = true, .data = @splat(0) };
-        sleepNanos(10 * std.time.ns_per_ms);
+        if (nowNanos() >= deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake);
     }
-    return error.TimedOut;
 }
 
 fn tcpCloseBlocking(sock: *TcpSocket) void {
@@ -1499,6 +1540,7 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
         tcp_lock.lock();
         if (sock.in_use) sock.state = .closed;
         tcp_lock.unlock();
+        tcpWakeSock(sock);
         return;
     };
 
@@ -1532,13 +1574,15 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
         sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{});
     }
 
-    var waited: u32 = 0;
-    while (waited < 1000) : (waited += 10) {
+    const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
+    while (true) {
         tcp_lock.lock();
         const done = !sock.in_use or sock.state == .closed or sock.recv_rst or sock.state == .fin_wait_2;
+        const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (done) break;
-        sleepNanos(10 * std.time.ns_per_ms);
+        if (nowNanos() >= deadline) break;
+        tcpWaitSock(sock, wake);
     }
 }
 
@@ -1573,6 +1617,15 @@ fn tcpTimerMain() void {
             }
         }
         tcp_lock.unlock();
+
+        // Tick-wake blocked socket/listener threads so deadline-based waits
+        // observe timeouts even when no state transition happens.
+        for (&tcp_sockets) |*s| {
+            if (s.in_use) tcpWakeSockTick(s);
+        }
+        for (&tcp_listeners) |*l| {
+            if (l.in_use) tcpWakeListenerTick(l);
+        }
 
         if (reaped > 0) log.info("tcp reaped {} stale syn_received socket(s)", .{reaped});
         for (pending[0..pending_n]) |reply| sendTcpOutgoing(reply);
