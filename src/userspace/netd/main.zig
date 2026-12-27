@@ -725,6 +725,10 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
     if (!ready) return error.NotFound;
 
     if (dnsCacheLookup(name)) |ip| {
+        if (ip.isAny()) {
+            log.info("DNS negative cache hit {s}", .{name});
+            return error.NotFound;
+        }
         log.info("DNS cache hit {s} -> {f}", .{ name, ip });
         return ip;
     }
@@ -786,10 +790,12 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
                     name,
                     @intFromEnum(resp.rcode),
                 });
+                dnsCacheInsert(name, abi.net.Ipv4.any, 30);
                 return error.NotFound;
             }
             const answer = resp.answer orelse {
                 log.info("DNS: no A record for {s}", .{name});
+                dnsCacheInsert(name, abi.net.Ipv4.any, 30);
                 return error.NotFound;
             };
             log.info("DNS answer {s} -> {f} ttl={}", .{
@@ -1694,9 +1700,28 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
 }
 
 fn tcpTimerMain() void {
-    const poll_ns: u128 = 250 * std.time.ns_per_ms;
+    const max_poll_ns: u128 = 250 * std.time.ns_per_ms;
     while (true) {
-        sleepNanos(poll_ns);
+        const now0 = nowNanos();
+        var next_ns: u128 = now0 + max_poll_ns;
+
+        tcp_lock.lock();
+        for (&tcp_sockets) |*s| {
+            if (!s.in_use or s.state != .syn_received) continue;
+            const retransmit_at = s.last_syn_ack_ns +| abi.net_tcp.syn_ack_retransmit_interval_ns;
+            const expire_at = s.state_since_ns +| abi.net_tcp.syn_received_timeout_ns;
+            if (retransmit_at < next_ns) next_ns = retransmit_at;
+            if (expire_at < next_ns) next_ns = expire_at;
+        }
+        for (&tcp_listeners) |*l| {
+            if (!l.in_use) continue;
+            for (&l.accept_waiters) |*w| {
+                if (w.in_use and w.deadline_ns != 0 and w.deadline_ns < next_ns) next_ns = w.deadline_ns;
+            }
+        }
+        tcp_lock.unlock();
+
+        if (next_ns > now0) sleepNanos(next_ns - now0);
         const now = nowNanos();
         var pending: [max_tcp_sockets]TcpOutgoing = undefined;
         var pending_n: usize = 0;
@@ -2095,12 +2120,26 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
 
 //
 
+var arp_last_req_ns: u128 = 0;
+var arp_last_req_ip: abi.net.Ipv4 = abi.net.Ipv4.any;
+var arp_req_lock: abi.thread.Mutex = .{};
+
 fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
     if (arpLookup(ip)) |m| return m;
     if (local_ip.isAny()) return null;
 
     for (0..5) |_| {
-        sendArpRequest(ip);
+        const now = nowNanos();
+        arp_req_lock.lock();
+        const same_ip = ipEqual(arp_last_req_ip, ip);
+        const recent = same_ip and now -% arp_last_req_ns < 200 * std.time.ns_per_ms;
+        if (!recent) {
+            arp_last_req_ip = ip;
+            arp_last_req_ns = now;
+        }
+        arp_req_lock.unlock();
+        if (!recent) sendArpRequest(ip);
+
         const deadline = nowNanos() + 500 * std.time.ns_per_ms;
         while (nowNanos() < deadline) {
             if (arpLookup(ip)) |m| return m;
