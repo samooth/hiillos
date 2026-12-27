@@ -22,7 +22,10 @@ via a timer thread (10s timeout), and a dedicated net-test image/initfs.
 `zig build net-test` covers DHCP/ping/DNS/HTTP/HTTPS, guest connect to a closed
 host port (`ConnectionRefused`), inbound TCP echo over hostfwd (5 connections,
 including 1024-byte payload and FIN-only connection), and a hostfwd probe to a
-closed guest port (RST). Full socket zero-copy remains the Phase 2 follow-up.
+closed guest port (RST). `Accept` parks detached LPC replies (waiter queue, with
+`AcceptTimeout` deadline expiry via timer) so the listener daemon can still
+service `CloseRequest`; ARP/DNS/DHCP/ping waits use futex wakeups (tick-woken
+for deadlines). Full socket zero-copy remains the Phase 2 follow-up.
 
 Goal: make the URI schemes promised by the README (`tcp://`, `https://`)
 real, the microkernel way: no networking in the kernel, drivers and protocol

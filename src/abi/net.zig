@@ -1315,8 +1315,16 @@ pub const NetdProtocol = struct {
 /// API between applications and a listening TCP endpoint returned by
 /// `NetdProtocol.Listen`. `Accept` waits for the next inbound connection and
 /// returns a connected socket capability speaking `SocketProtocol`.
+/// `AcceptTimeout` is the same but returns `timed_out` after `timeout_ms`.
 pub const ListenerProtocol = struct {
     pub const Accept = struct {
+        pub const Response = abi.Result(caps.Sender, sys.ErrorEnum);
+        pub const Union = Request;
+    };
+
+    pub const AcceptTimeout = struct {
+        timeout_ms: u32 = 0,
+
         pub const Response = abi.Result(caps.Sender, sys.ErrorEnum);
         pub const Union = Request;
     };
@@ -1328,6 +1336,7 @@ pub const ListenerProtocol = struct {
 
     pub const Request = lpc.Request(&.{
         Accept,
+        AcceptTimeout,
         CloseRequest,
     });
 };

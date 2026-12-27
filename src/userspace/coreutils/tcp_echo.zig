@@ -14,10 +14,9 @@ pub fn main(ctx: Ctx) !void {
     };
     if (port == 0) return help(ctx);
 
-    // Accept is event-driven (blocking) on the netd side; timeout is kept for
-    // CLI compatibility but not used as an accept poll interval anymore.
+    var timeout_ms: u32 = 30000;
     if (ctx.args.next()) |t| {
-        _ = std.fmt.parseInt(u32, t, 10) catch 30000;
+        timeout_ms = std.fmt.parseInt(u32, t, 10) catch 30000;
     }
 
     var max_connections: u32 = 1;
@@ -44,9 +43,22 @@ pub fn main(ctx: Ctx) !void {
 
     var total: usize = 0;
     var connections: u32 = 0;
+    const deadline_ns = abi.time.nanoTimestamp() + @as(u128, timeout_ms) * std.time.ns_per_ms;
 
     while (connections < max_connections) {
-        const accept_resp = abi.lpc.call(abi.net.ListenerProtocol.Accept, .{}, listener) catch |err| {
+        const now = abi.time.nanoTimestamp();
+        if (now >= deadline_ns) {
+            try ctx.stderr.print("tcp-echo: accept: TimedOut\n", .{});
+            break;
+        }
+        const remaining_ms: u32 = @intCast(@min(
+            @as(u128, std.math.maxInt(u32)),
+            (deadline_ns - now) / std.time.ns_per_ms,
+        ));
+
+        const accept_resp = abi.lpc.call(abi.net.ListenerProtocol.AcceptTimeout, .{
+            .timeout_ms = remaining_ms,
+        }, listener) catch |err| {
             try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
             _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
             listener.close();
@@ -54,6 +66,10 @@ pub fn main(ctx: Ctx) !void {
         };
 
         const socket = accept_resp.asErrorUnion() catch |err| {
+            if (err == error.TimedOut) {
+                try ctx.stderr.print("tcp-echo: accept: TimedOut\n", .{});
+                break;
+            }
             try ctx.stderr.print("tcp-echo: accept: {}\n", .{err});
             _ = abi.lpc.call(abi.net.ListenerProtocol.CloseRequest, .{}, listener) catch {};
             listener.close();

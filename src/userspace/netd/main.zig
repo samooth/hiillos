@@ -99,6 +99,16 @@ const ArpEntry = struct {
 
 var arp_entries: [arp_max]?ArpEntry = @splat(null);
 var arp_lock: abi.thread.Mutex = .{};
+var arp_wake_seq: std.atomic.Value(u32) = .init(0);
+
+fn arpWake() void {
+    _ = arp_wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&arp_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn arpWait(expected: u32) void {
+    abi.sys.futexWait(&arp_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+}
 
 fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
     arp_lock.lock();
@@ -113,12 +123,12 @@ fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
 
 fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
     arp_lock.lock();
-    defer arp_lock.unlock();
-
     for (&arp_entries) |*maybe_entry| {
         if (maybe_entry.*) |entry| {
             if (ipEqual(entry.ip, ip)) {
                 maybe_entry.* = .{ .ip = ip, .mac = mac_addr };
+                arp_lock.unlock();
+                arpWake();
                 return;
             }
         }
@@ -128,10 +138,14 @@ fn arpInsert(ip: abi.net.Ipv4, mac_addr: abi.net.Mac) void {
     for (&arp_entries) |*maybe_entry| {
         if (maybe_entry.* == null) {
             maybe_entry.* = .{ .ip = ip, .mac = mac_addr };
+            arp_lock.unlock();
+            arpWake();
             return;
         }
     }
     arp_entries[arp_max - 1] = .{ .ip = ip, .mac = mac_addr };
+    arp_lock.unlock();
+    arpWake();
 }
 
 //
@@ -140,6 +154,16 @@ const ping_id: u16 = 0x1234;
 var ping_lock: abi.thread.Mutex = .{};
 var ping_wait_seq: u16 = 0;
 var ping_replied: bool = false;
+var ping_wake_seq: std.atomic.Value(u32) = .init(0);
+
+fn pingWake() void {
+    _ = ping_wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&ping_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn pingWait(expected: u32) void {
+    abi.sys.futexWait(&ping_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+}
 
 //
 
@@ -370,6 +394,16 @@ const DhcpReply = struct {
 var dhcp_lock: abi.thread.Mutex = .{};
 var dhcp_expected_xid: u32 = 0;
 var dhcp_reply: DhcpReply = .{};
+var dhcp_wake_seq: std.atomic.Value(u32) = .init(0);
+
+fn dhcpWake() void {
+    _ = dhcp_wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&dhcp_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn dhcpWait(expected: u32) void {
+    abi.sys.futexWait(&dhcp_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+}
 
 fn sendDhcp(req: abi.net.dhcp.Request) void {
     var buf: [abi.net.dhcp.min_message_len]u8 = undefined;
@@ -403,25 +437,24 @@ fn processDhcpPacket(
     const msg_type = msg.message_type orelse return;
 
     var accepted = false;
-    {
-        dhcp_lock.lock();
-        defer dhcp_lock.unlock();
-        if (msg.xid == dhcp_expected_xid) {
-            dhcp_reply = .{
-                .valid = true,
-                .xid = msg.xid,
-                .msg_type = msg_type,
-                .yiaddr = msg.yiaddr,
-                .subnet_mask = msg.subnet_mask,
-                .router = msg.router,
-                .dns = msg.dns,
-                .server_id = msg.server_id,
-                .lease_time = msg.lease_time,
-            };
-            accepted = true;
-        }
+    dhcp_lock.lock();
+    if (msg.xid == dhcp_expected_xid) {
+        dhcp_reply = .{
+            .valid = true,
+            .xid = msg.xid,
+            .msg_type = msg_type,
+            .yiaddr = msg.yiaddr,
+            .subnet_mask = msg.subnet_mask,
+            .router = msg.router,
+            .dns = msg.dns,
+            .server_id = msg.server_id,
+            .lease_time = msg.lease_time,
+        };
+        accepted = true;
     }
+    dhcp_lock.unlock();
     if (accepted) {
+        dhcpWake();
         log.info("DHCP reply type={} yiaddr={f}", .{
             @intFromEnum(msg_type),
             msg.yiaddr,
@@ -441,20 +474,20 @@ fn waitDhcpReply(
     want: abi.net.dhcp.MessageType,
     timeout_ms: u32,
 ) ?DhcpReply {
-    var waited: u32 = 0;
-    while (waited <= timeout_ms) : (waited += 10) {
-        {
-            dhcp_lock.lock();
-            defer dhcp_lock.unlock();
-            if (dhcp_reply.valid and dhcp_reply.xid == xid and
-                (dhcp_reply.msg_type == want or dhcp_reply.msg_type == .nak))
-            {
-                const reply = dhcp_reply;
-                dhcp_reply.valid = false;
-                return reply;
-            }
+    const deadline = nowNanos() + @as(u128, timeout_ms) * std.time.ns_per_ms;
+    while (nowNanos() <= deadline) {
+        dhcp_lock.lock();
+        const matched = dhcp_reply.valid and dhcp_reply.xid == xid and
+            (dhcp_reply.msg_type == want or dhcp_reply.msg_type == .nak);
+        if (matched) {
+            const reply = dhcp_reply;
+            dhcp_reply.valid = false;
+            dhcp_lock.unlock();
+            return reply;
         }
-        if (waited < timeout_ms) sleepNanos(10_000_000);
+        const seq = dhcp_wake_seq.load(.acquire);
+        dhcp_lock.unlock();
+        dhcpWait(seq);
     }
     return null;
 }
@@ -549,6 +582,16 @@ const DnsPending = struct {
 
 var dns_pending: DnsPending = .{};
 var dns_pending_lock: abi.thread.Mutex = .{};
+var dns_wake_seq: std.atomic.Value(u32) = .init(0);
+
+fn dnsWake() void {
+    _ = dns_wake_seq.fetchAdd(1, .release);
+    abi.sys.futexWake(&dns_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
+}
+
+fn dnsWait(expected: u32) void {
+    abi.sys.futexWait(&dns_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+}
 
 fn dnsCacheLookup(name: []const u8) ?abi.net.Ipv4 {
     const now = nowNanos();
@@ -652,12 +695,15 @@ fn processDnsPacket(
     const id = (@as(u16, payload[0]) << 8) | payload[1];
 
     dns_pending_lock.lock();
-    defer dns_pending_lock.unlock();
-
-    if (!dns_pending.active or dns_pending.id != id) return;
+    if (!dns_pending.active or dns_pending.id != id) {
+        dns_pending_lock.unlock();
+        return;
+    }
     @memcpy(dns_pending.reply[0..payload.len], payload);
     dns_pending.reply_len = payload.len;
     dns_pending.replied = true;
+    dns_pending_lock.unlock();
+    dnsWake();
 }
 
 fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
@@ -714,13 +760,18 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
         log.info("DNS query {s} id=0x{x} -> {f}", .{ name, id, dns_server });
 
         var reply_len: ?usize = null;
-        var waited: u32 = 0;
-        while (waited <= 1000) : (waited += 10) {
+        const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
+        while (nowNanos() < deadline) {
             if (dnsTakeReply(id, reply_buf[0..])) |len| {
                 reply_len = len;
                 break;
             }
-            if (waited < 1000) sleepNanos(10_000_000);
+            const seq = dns_wake_seq.load(.acquire);
+            if (dnsTakeReply(id, reply_buf[0..])) |len| {
+                reply_len = len;
+                break;
+            }
+            dnsWait(seq);
         }
 
         if (reply_len) |len| {
@@ -926,11 +977,12 @@ fn tcpRelease(sock: *TcpSocket) void {
 }
 
 const max_tcp_listeners = 4;
-const tcp_accept_backlog = 4;
-const tcp_accept_waiters_max = 4;
+const tcp_accept_backlog = 8;
+const tcp_accept_waiters_max = 8;
 
 const AcceptWaiter = struct {
     in_use: bool = false,
+    deadline_ns: u128 = 0, // 0 = no deadline
     reply: abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = .{},
 };
 
@@ -972,10 +1024,14 @@ const TcpListener = struct {
         return sock;
     }
 
-    fn pushAcceptWaiterLocked(self: *TcpListener, reply: abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response)) bool {
+    fn pushAcceptWaiterLocked(
+        self: *TcpListener,
+        reply: abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response),
+        deadline_ns: u128,
+    ) bool {
         for (&self.accept_waiters) |*w| {
             if (!w.in_use) {
-                w.* = .{ .in_use = true, .reply = reply };
+                w.* = .{ .in_use = true, .deadline_ns = deadline_ns, .reply = reply };
                 return true;
             }
         }
@@ -1646,6 +1702,9 @@ fn tcpTimerMain() void {
         var pending_n: usize = 0;
         var reaped: usize = 0;
 
+        var expired_accepts: [max_tcp_listeners * tcp_accept_waiters_max]abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = undefined;
+        var expired_accepts_n: usize = 0;
+
         tcp_lock.lock();
         for (&tcp_sockets) |*s| {
             if (!s.in_use or s.state != .syn_received) continue;
@@ -1667,6 +1726,19 @@ fn tcpTimerMain() void {
                 pending_n += 1;
             }
         }
+        for (&tcp_listeners) |*l| {
+            if (!l.in_use) continue;
+            for (&l.accept_waiters) |*w| {
+                if (!w.in_use) continue;
+                if (w.deadline_ns != 0 and now >= w.deadline_ns) {
+                    if (expired_accepts_n < expired_accepts.len) {
+                        expired_accepts[expired_accepts_n] = w.reply;
+                        expired_accepts_n += 1;
+                    }
+                    w.* = .{};
+                }
+            }
+        }
         tcp_lock.unlock();
 
         // Tick-wake blocked socket/listener threads so deadline-based waits
@@ -1677,7 +1749,14 @@ fn tcpTimerMain() void {
         for (&tcp_listeners) |*l| {
             if (l.in_use) tcpWakeListenerTick(l);
         }
+        arpWake();
+        dnsWake();
+        dhcpWake();
+        pingWake();
 
+        for (expired_accepts[0..expired_accepts_n]) |*w| {
+            fulfillAcceptWithError(w, .timed_out);
+        }
         if (reaped > 0) log.info("tcp reaped {} stale syn_received socket(s)", .{reaped});
         for (pending[0..pending_n]) |reply| sendTcpOutgoing(reply);
     }
@@ -1755,6 +1834,7 @@ const ListenerServer = struct {
 
     pub const routes = .{
         listenerAccept,
+        listenerAcceptTimeout,
         listenerClose,
     };
     pub const Request = abi.net.ListenerProtocol.Request;
@@ -1800,12 +1880,11 @@ fn fulfillAcceptWithError(
     waiter.send(.{ .err = err }) catch {};
 }
 
-fn listenerAccept(
-    daemon: *abi.lpc.Daemon(ListenerServer),
-    handler: abi.lpc.Handler(abi.net.ListenerProtocol.Accept),
+fn listenerAcceptCommon(
+    listener: *TcpListener,
+    reply: *abi.lpc.Reply(abi.net.ListenerProtocol.Accept.Response),
+    timeout_ms: ?u32,
 ) !void {
-    const listener = daemon.ctx.listener;
-
     // Fast path: a connection is already queued.
     tcp_lock.lock();
     const pop_result = listener.popLocked();
@@ -1813,7 +1892,7 @@ fn listenerAccept(
     tcp_lock.unlock();
 
     if (pop_result) |sock| {
-        var detached = handler.reply.detach() catch {
+        var detached = reply.detach() catch {
             tcpCloseBlocking(sock);
             tcpRelease(sock);
             return;
@@ -1822,14 +1901,19 @@ fn listenerAccept(
         return;
     }
     if (closed_now) {
-        handler.reply.send(.{ .err = .bad_handle });
+        reply.send(.{ .err = .bad_handle });
         return;
     }
 
-    // No pending connection: park the reply until processTcp enqueues one or
-    // the listener is closed. Detach first (syscall) so tcp_lock is not held.
-    var detached = handler.reply.detach() catch {
-        handler.reply.send(.{ .err = .internal });
+    const deadline_ns: u128 = if (timeout_ms) |ms|
+        nowNanos() + @as(u128, ms) * std.time.ns_per_ms
+    else
+        0;
+
+    // No pending connection: park the reply until processTcp enqueues one,
+    // the listener is closed, or the timeout expires.
+    var detached = reply.detach() catch {
+        reply.send(.{ .err = .internal });
         return;
     };
 
@@ -1844,12 +1928,31 @@ fn listenerAccept(
         fulfillAcceptWithSocket(&detached, sock);
         return;
     }
-    if (!listener.pushAcceptWaiterLocked(detached)) {
+    if (timeout_ms != null and timeout_ms.? == 0) {
+        tcp_lock.unlock();
+        fulfillAcceptWithError(&detached, .timed_out);
+        return;
+    }
+    if (!listener.pushAcceptWaiterLocked(detached, deadline_ns)) {
         tcp_lock.unlock();
         fulfillAcceptWithError(&detached, .retry);
         return;
     }
     tcp_lock.unlock();
+}
+
+fn listenerAccept(
+    daemon: *abi.lpc.Daemon(ListenerServer),
+    handler: abi.lpc.Handler(abi.net.ListenerProtocol.Accept),
+) !void {
+    try listenerAcceptCommon(daemon.ctx.listener, handler.reply, null);
+}
+
+fn listenerAcceptTimeout(
+    daemon: *abi.lpc.Daemon(ListenerServer),
+    handler: abi.lpc.Handler(abi.net.ListenerProtocol.AcceptTimeout),
+) !void {
+    try listenerAcceptCommon(daemon.ctx.listener, handler.reply, handler.req.timeout_ms);
 }
 
 fn listenerClose(
@@ -1976,11 +2079,14 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
             log.info("echo request from {f} seq={} -> reply", .{ src_ip, echo.seq });
         },
         .echo_reply => {
+            var matched = false;
             ping_lock.lock();
-            defer ping_lock.unlock();
             if (echo.id == ping_id and echo.seq == ping_wait_seq) {
                 ping_replied = true;
+                matched = true;
             }
+            ping_lock.unlock();
+            if (matched) pingWake();
             log.info("echo reply from {f} id={} seq={}", .{ src_ip, echo.id, echo.seq });
         },
         else => {},
@@ -1991,28 +2097,40 @@ fn processIcmp(src_ip: abi.net.Ipv4, payload: []const u8) void {
 
 fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
     if (arpLookup(ip)) |m| return m;
+    if (local_ip.isAny()) return null;
 
     for (0..5) |_| {
         sendArpRequest(ip);
-        for (0..100_000) |_| {
-            abi.thread.yield();
+        const deadline = nowNanos() + 500 * std.time.ns_per_ms;
+        while (nowNanos() < deadline) {
             if (arpLookup(ip)) |m| return m;
+            const seq = arp_wake_seq.load(.acquire);
+            if (arpLookup(ip)) |m| return m;
+            arpWait(seq);
         }
+        if (arpLookup(ip)) |m| return m;
     }
     return null;
 }
 
 fn waitForPingReply(seq: u16) bool {
-    for (0..200_000) |_| {
-        {
-            ping_lock.lock();
-            defer ping_lock.unlock();
-            if (ping_replied and ping_wait_seq == seq) {
-                ping_replied = false;
-                return true;
-            }
+    const deadline = nowNanos() + 1000 * std.time.ns_per_ms;
+    while (nowNanos() < deadline) {
+        ping_lock.lock();
+        if (ping_replied and ping_wait_seq == seq) {
+            ping_replied = false;
+            ping_lock.unlock();
+            return true;
         }
-        abi.thread.yield();
+        const wake = ping_wake_seq.load(.acquire);
+        ping_lock.unlock();
+        pingWait(wake);
+    }
+    ping_lock.lock();
+    defer ping_lock.unlock();
+    if (ping_replied and ping_wait_seq == seq) {
+        ping_replied = false;
+        return true;
     }
     return false;
 }
