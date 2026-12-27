@@ -881,6 +881,15 @@ const TcpSocket = struct {
     syn_ack_retries: u8 = 0,
     wake_seq: std.atomic.Value(u32) = .init(0),
 
+    // One in-flight segment for stop-and-wait retransmission.
+    pending_valid: bool = false,
+    pending_seq: u32 = 0,
+    pending_len: usize = 0, // payload bytes (SYN/FIN counted separately)
+    pending_flags: abi.net.tcp.Flags = .{},
+    pending_payload: [1200]u8 = @splat(0),
+    pending_last_ns: u128 = 0,
+    pending_retries: u8 = 0,
+
     fn resetFields(self: *TcpSocket) void {
         self.in_use = false;
         self.state = .closed;
@@ -897,6 +906,12 @@ const TcpSocket = struct {
         self.state_since_ns = 0;
         self.last_syn_ack_ns = 0;
         self.syn_ack_retries = 0;
+        self.pending_valid = false;
+        self.pending_seq = 0;
+        self.pending_len = 0;
+        self.pending_flags = .{};
+        self.pending_last_ns = 0;
+        self.pending_retries = 0;
         _ = self.wake_seq.fetchAdd(1, .release);
     }
 
@@ -1325,6 +1340,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     if (!flags.ack or abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
                         sock.recv_rst = true;
                         sock.state = .closed;
+                        sock.pending_valid = false;
                     }
                 } else if (flags.ack and !abi.net_tcp.ackAcceptable(sock.snd_una, sock.snd_nxt, seg.header.ack)) {
                     reply = .{
@@ -1339,6 +1355,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 } else if (flags.syn and flags.ack) {
                     sock.rcv_nxt = seg.header.seq +% 1;
                     sock.snd_una = seg.header.ack;
+                    sock.pending_valid = false;
                     sock.state = .established;
                     reply = tcpAckReplyLocked(sock);
                 } else if (flags.syn and !flags.ack) {
@@ -1433,8 +1450,10 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 if (action.reset) {
                     sock.recv_rst = true;
                     sock.state = .closed;
+                    sock.pending_valid = false;
                 } else {
                     if (action.accepted_ack) sock.snd_una = seg.header.ack;
+                    if (sock.pending_valid and sock.snd_una == sock.snd_nxt) sock.pending_valid = false;
                     if (action.accept_data) {
                         sock.recvPush(seg.payload[0..action.data_len]);
                         sock.rcv_nxt +%= @intCast(action.data_len);
@@ -1533,6 +1552,17 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
         sock.snd_nxt +%= 1;
     }
 
+    {
+        tcp_lock.lock();
+        defer tcp_lock.unlock();
+        sock.pending_valid = true;
+        sock.pending_seq = seq;
+        sock.pending_len = 0;
+        sock.pending_flags = .{ .syn = true };
+        sock.pending_last_ns = nowNanos();
+        sock.pending_retries = 0;
+    }
+
     sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, 0, .{ .syn = true }, window, &.{});
 
     const deadline = nowNanos() + 3000 * std.time.ns_per_ms;
@@ -1600,6 +1630,19 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         .window = window,
     }, data[0..chunk_len]);
     abi.net.tcp.finishChecksum(buf[0..total], total, local_ip, remote_ip);
+
+    {
+        tcp_lock.lock();
+        defer tcp_lock.unlock();
+        sock.pending_valid = true;
+        sock.pending_seq = seq;
+        sock.pending_len = chunk_len;
+        sock.pending_flags = .{ .ack = true, .psh = true };
+        @memcpy(sock.pending_payload[0..chunk_len], data[0..chunk_len]);
+        sock.pending_last_ns = nowNanos();
+        sock.pending_retries = 0;
+    }
+
     sendIpv4(dst_mac, remote_ip, .tcp, buf[0..total]);
 
     // wait for ACK (simple stop-and-wait)
@@ -1684,6 +1727,14 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
     tcp_lock.unlock();
 
     if (send_fin) {
+        tcp_lock.lock();
+        sock.pending_valid = true;
+        sock.pending_seq = seq;
+        sock.pending_len = 0;
+        sock.pending_flags = .{ .fin = true, .ack = true };
+        sock.pending_last_ns = nowNanos();
+        sock.pending_retries = 0;
+        tcp_lock.unlock();
         sendTcpPacketMac(dst_mac, remote_ip, local_port, remote_port, seq, ack, .{ .fin = true, .ack = true }, window, &.{});
     }
 
@@ -1726,29 +1777,70 @@ fn tcpTimerMain() void {
         var pending: [max_tcp_sockets]TcpOutgoing = undefined;
         var pending_n: usize = 0;
         var reaped: usize = 0;
+        const PendingData = struct { out: TcpOutgoing, payload: [1200]u8 = @splat(0), len: usize = 0 };
+        var pending_data: [max_tcp_sockets]PendingData = undefined;
+        var pending_data_n: usize = 0;
 
         var expired_accepts: [max_tcp_listeners * tcp_accept_waiters_max]abi.lpc.DetachedReply(abi.net.ListenerProtocol.Accept.Response) = undefined;
         var expired_accepts_n: usize = 0;
 
         tcp_lock.lock();
         for (&tcp_sockets) |*s| {
-            if (!s.in_use or s.state != .syn_received) continue;
-            if (abi.net_tcp.isStale(now, s.state_since_ns, abi.net_tcp.syn_received_timeout_ns)) {
-                s.resetFields();
-                reaped += 1;
+            if (!s.in_use) continue;
+            if (s.state == .syn_received) {
+                if (abi.net_tcp.isStale(now, s.state_since_ns, abi.net_tcp.syn_received_timeout_ns)) {
+                    s.resetFields();
+                    reaped += 1;
+                    continue;
+                }
+                if (abi.net_tcp.shouldRetransmitSynAck(
+                    now,
+                    s.last_syn_ack_ns,
+                    s.syn_ack_retries,
+                    abi.net_tcp.syn_ack_retransmit_interval_ns,
+                    abi.net_tcp.syn_ack_max_retries,
+                )) {
+                    s.last_syn_ack_ns = now;
+                    s.syn_ack_retries += 1;
+                    pending[pending_n] = tcpSynAckReplyLocked(s);
+                    pending_n += 1;
+                }
                 continue;
             }
-            if (abi.net_tcp.shouldRetransmitSynAck(
-                now,
-                s.last_syn_ack_ns,
-                s.syn_ack_retries,
-                abi.net_tcp.syn_ack_retransmit_interval_ns,
-                abi.net_tcp.syn_ack_max_retries,
-            )) {
-                s.last_syn_ack_ns = now;
-                s.syn_ack_retries += 1;
-                pending[pending_n] = tcpSynAckReplyLocked(s);
-                pending_n += 1;
+
+            if (s.pending_valid) {
+                switch (abi.net_tcp.retransmitAction(
+                    now,
+                    s.pending_last_ns,
+                    s.pending_retries,
+                    abi.net_tcp.data_retransmit_interval_ns,
+                    abi.net_tcp.data_max_retries,
+                )) {
+                    .none => {},
+                    .retransmit => {
+                        s.pending_last_ns = now;
+                        s.pending_retries += 1;
+                        pending_data[pending_data_n] = .{
+                            .out = .{
+                                .remote_ip = s.remote_ip,
+                                .local_port = s.local_port,
+                                .remote_port = s.remote_port,
+                                .seq = s.pending_seq,
+                                .ack = s.rcv_nxt,
+                                .flags = s.pending_flags,
+                                .window = tcpWindowLocked(s),
+                            },
+                            .len = s.pending_len,
+                        };
+                        @memcpy(pending_data[pending_data_n].payload[0..s.pending_len], s.pending_payload[0..s.pending_len]);
+                        pending_data_n += 1;
+                    },
+                    .give_up => {
+                        s.pending_valid = false;
+                        s.recv_rst = true;
+                        s.state = .closed;
+                    },
+                }
             }
         }
         for (&tcp_listeners) |*l| {
@@ -1784,6 +1876,18 @@ fn tcpTimerMain() void {
         }
         if (reaped > 0) log.info("tcp reaped {} stale syn_received socket(s)", .{reaped});
         for (pending[0..pending_n]) |reply| sendTcpOutgoing(reply);
+        for (pending_data[0..pending_data_n]) |pd| {
+            sendTcpPacket(
+                pd.out.remote_ip,
+                pd.out.local_port,
+                pd.out.remote_port,
+                pd.out.seq,
+                pd.out.ack,
+                pd.out.flags,
+                pd.out.window,
+                pd.payload[0..pd.len],
+            );
+        }
     }
 }
 

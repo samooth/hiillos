@@ -18,6 +18,30 @@ pub const syn_ack_retransmit_interval_ns: u128 = 1 * std.time.ns_per_s;
 pub const syn_received_timeout_ns: u128 = 10 * std.time.ns_per_s;
 pub const syn_ack_max_retries: u8 = 5;
 
+/// Active/data retransmission policy (stop-and-wait, minimal).
+pub const data_retransmit_interval_ns: u128 = 500 * std.time.ns_per_ms;
+pub const data_max_retries: u8 = 6;
+pub const time_wait_ns: u128 = 2 * std.time.ns_per_s;
+
+pub const RetransmitAction = enum {
+    none,
+    retransmit,
+    give_up,
+};
+
+pub fn retransmitAction(
+    now: u128,
+    last_sent: u128,
+    retries: u8,
+    interval_ns: u128,
+    max_retries: u8,
+) RetransmitAction {
+    if (last_sent == 0) return .none;
+    if (now -% last_sent < interval_ns) return .none;
+    if (retries >= max_retries) return .give_up;
+    return .retransmit;
+}
+
 pub fn isValidSyn(flags: net.tcp.Flags) bool {
     return flags.syn and !flags.ack and !flags.rst and !flags.fin;
 }
@@ -508,4 +532,17 @@ test "timer: shouldRetransmitSynAck boundaries and cap" {
     try std.testing.expect(shouldRetransmitSynAck(110, 100, 0, 10, 5));
     try std.testing.expect(!shouldRetransmitSynAck(110, 100, 5, 10, 5));
     try std.testing.expect(!shouldRetransmitSynAck(105, 100, 0, 10, 5));
+}
+
+test "timer: retransmitAction boundaries" {
+    try std.testing.expectEqual(RetransmitAction.none, retransmitAction(100, 0, 0, 10, 5));
+    try std.testing.expectEqual(RetransmitAction.none, retransmitAction(109, 100, 0, 10, 5));
+    try std.testing.expectEqual(RetransmitAction.retransmit, retransmitAction(110, 100, 0, 10, 5));
+    try std.testing.expectEqual(RetransmitAction.retransmit, retransmitAction(150, 100, 4, 10, 5));
+    try std.testing.expectEqual(RetransmitAction.give_up, retransmitAction(150, 100, 5, 10, 5));
+}
+
+test "timer: time_wait constant is bounded" {
+    try std.testing.expect(time_wait_ns > 0);
+    try std.testing.expect(time_wait_ns <= 60 * std.time.ns_per_s);
 }
