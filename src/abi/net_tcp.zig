@@ -31,6 +31,52 @@ pub fn sendWindowLen(peer_window: u16, peer_mss: u16, pending_len: usize) usize 
     return @min(@min(wnd, mss), pending_len);
 }
 
+pub const SendSlot = struct {
+    valid: bool = false,
+    seq: u32 = 0,
+    len: u16 = 0,
+    flags: net.tcp.Flags = .{},
+    sent_ns: u128 = 0,
+    retries: u8 = 0,
+};
+
+pub const SendQueue = struct {
+    slots: [2]SendSlot = @splat(.{}),
+
+    pub fn inflight(self: *const SendQueue) usize {
+        var n: usize = 0;
+        for (self.slots) |s| if (s.valid) {
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn push(self: *SendQueue, slot: SendSlot) bool {
+        for (&self.slots) |*s| {
+            if (!s.valid) {
+                s.* = slot;
+                s.valid = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn ackThrough(self: *SendQueue, snd_una: u32) usize {
+        var acked: usize = 0;
+        for (&self.slots) |*s| {
+            if (!s.valid) continue;
+            const end = s.seq +% @as(u32, s.len) +% @as(u32, @intFromBool(s.flags.syn or s.flags.fin));
+            // fully acked when end <= snd_una in seq space
+            if (end == snd_una or !net.tcp.seqBefore(snd_una, end)) {
+                s.valid = false;
+                acked += 1;
+            }
+        }
+        return acked;
+    }
+};
+
 pub fn sendAllowed(snd_una: u32, snd_nxt: u32, peer_window: u16, peer_mss: u16, queued_len: usize) usize {
     const inflight: u32 = snd_nxt -% snd_una;
     const wnd: usize = peer_window;
@@ -672,6 +718,18 @@ test "sendWindowLen: respects peer window and mss" {
     try std.testing.expectEqual(@as(usize, 536), sendWindowLen(4096, 536, 1000));
     try std.testing.expectEqual(@as(usize, 0), sendWindowLen(0, 1200, 100));
     try std.testing.expectEqual(@as(usize, 50), sendWindowLen(1000, 1200, 50));
+}
+
+test "send queue: push/ack inflight accounting" {
+    var q = SendQueue{};
+    try std.testing.expect(q.push(.{ .seq = 100, .len = 10, .flags = .{ .ack = true, .psh = true }, .valid = true }));
+    try std.testing.expect(q.push(.{ .seq = 110, .len = 10, .flags = .{ .ack = true, .psh = true }, .valid = true }));
+    try std.testing.expect(!q.push(.{ .seq = 120, .len = 10, .flags = .{ .ack = true, .psh = true }, .valid = true }));
+    try std.testing.expectEqual(@as(usize, 2), q.inflight());
+    try std.testing.expectEqual(@as(usize, 1), q.ackThrough(110));
+    try std.testing.expectEqual(@as(usize, 1), q.inflight());
+    try std.testing.expectEqual(@as(usize, 1), q.ackThrough(120));
+    try std.testing.expectEqual(@as(usize, 0), q.inflight());
 }
 
 test "sendAllowed: sliding window accounting" {
