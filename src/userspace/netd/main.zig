@@ -1669,31 +1669,50 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         }
                     }
 
-                    // Bounded OOO buffer for future in-window segments.
-                    if (!action.accept_data and !action.accept_fin and !action.reset and
-                        seg.header.seq != sock.rcv_nxt and
-                        abi.net_tcp.canBufferOoo(seg.header.seq, sock.rcv_nxt, tcpWindowLocked(sock), seg.payload.len))
-                    {
-                        var exists = false;
-                        var free: ?*TcpOooSlot = null;
-                        for (&sock.ooo_slots) |*slot| {
-                            if (slot.valid) {
-                                if (slot.seq == seg.header.seq) {
-                                    exists = true;
-                                    break;
+                    // Bounded OOO buffer for future/overlapping in-window segments.
+                    var ooo_trimmed_inorder = false;
+                    var ooo_trimmed_len: usize = 0;
+                    var ooo_trimmed_fin = false;
+                    if (!action.accept_data and !action.accept_fin and !action.reset) {
+                        if (abi.net_tcp.trimOoo(seg.header.seq, seg.payload.len, flags.fin, sock.rcv_nxt, tcpWindowLocked(sock))) |trim| {
+                            if (trim.seq == sock.rcv_nxt) {
+                                ooo_trimmed_inorder = true;
+                                ooo_trimmed_len = trim.len;
+                                ooo_trimmed_fin = trim.fin;
+                                // apply in-order trimmed overlap now
+                                const space_now = sock.recv_buf.len - sock.recv_count;
+                                const take_now = @min(space_now, trim.len);
+                                if (take_now > 0) {
+                                    sock.recvPush(seg.payload[trim.off..][0..take_now]);
+                                    sock.rcv_nxt +%= @intCast(take_now);
                                 }
-                            } else if (free == null) {
-                                free = slot;
-                            }
-                        }
-                        if (!exists) {
-                            if (free) |free_slot| {
-                                free_slot.* = .{};
-                                free_slot.valid = true;
-                                free_slot.seq = seg.header.seq;
-                                free_slot.len = @intCast(@min(seg.payload.len, free_slot.data.len));
-                                free_slot.fin = flags.fin;
-                                @memcpy(free_slot.data[0..free_slot.len], seg.payload[0..free_slot.len]);
+                                if (ooo_trimmed_fin and take_now == trim.len) {
+                                    sock.rcv_nxt +%= 1;
+                                    sock.recv_eof = true;
+                                }
+                            } else {
+                                var exists = false;
+                                var free: ?*TcpOooSlot = null;
+                                for (&sock.ooo_slots) |*slot| {
+                                    if (slot.valid) {
+                                        if (slot.seq == trim.seq) {
+                                            exists = true;
+                                            break;
+                                        }
+                                    } else if (free == null) {
+                                        free = slot;
+                                    }
+                                }
+                                if (!exists) {
+                                    if (free) |free_slot| {
+                                        free_slot.* = .{};
+                                        free_slot.valid = true;
+                                        free_slot.seq = trim.seq;
+                                        free_slot.len = @intCast(@min(trim.len, free_slot.data.len));
+                                        free_slot.fin = trim.fin and free_slot.len == trim.len;
+                                        @memcpy(free_slot.data[0..free_slot.len], seg.payload[trim.off..][0..free_slot.len]);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1738,7 +1757,7 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                         sock.time_wait_since_ns = nowNanos();
                         sock.pending[0].valid = false;
                     }
-                    if (action.send_ack) reply = tcpAckReplyLocked(sock);
+                    if (action.send_ack or ooo_trimmed_inorder) reply = tcpAckReplyLocked(sock);
                 }
             },
             .time_wait => {

@@ -227,6 +227,42 @@ pub fn seqInWindow(seq: u32, rcv_nxt: u32, window: u32) bool {
 
 /// One-segment OOO acceptance: only the next expected seq is accepted now,
 /// but a single future in-window segment can be buffered by caller.
+pub const TrimmedOoo = struct {
+    seq: u32,
+    off: usize,
+    len: usize,
+    fin: bool,
+};
+
+pub fn trimOoo(seq: u32, payload_len: usize, fin: bool, rcv_nxt: u32, window: u32) ?TrimmedOoo {
+    if (window == 0) return null;
+    // no overlap with window [rcv_nxt, rcv_nxt+window)
+    if (!seqInWindow(seq, rcv_nxt, window) and seq != rcv_nxt) {
+        // seq may be before rcv_nxt but segment may extend into window
+        if (!net.tcp.seqBefore(seq, rcv_nxt)) return null;
+    }
+    // if entirely before rcv_nxt
+    if (net.tcp.seqBefore(seq, rcv_nxt) or seq == rcv_nxt) {
+        const already: u32 = rcv_nxt -% seq;
+        if (already >= @as(u32, @intCast(@min(payload_len, std.math.maxInt(u32))))) return null;
+        const off: usize = @intCast(already);
+        const remaining: usize = payload_len - off;
+        const win_off: u32 = 0;
+        _ = win_off;
+        const max_len: usize = @intCast(window);
+        const len = @min(remaining, max_len);
+        if (len == 0) return null;
+        return .{ .seq = rcv_nxt, .off = off, .len = len, .fin = fin and (off + len == payload_len) };
+    }
+    // seq after rcv_nxt
+    const off_w: u32 = seq -% rcv_nxt;
+    if (off_w >= window) return null;
+    const max_len: usize = @intCast(window - off_w);
+    const len = @min(payload_len, max_len);
+    if (len == 0) return null;
+    return .{ .seq = seq, .off = 0, .len = len, .fin = fin and (len == payload_len) };
+}
+
 pub fn canBufferOoo(seq: u32, rcv_nxt: u32, window: u32, payload_len: usize) bool {
     if (seq == rcv_nxt) return false;
     if (!seqInWindow(seq, rcv_nxt, window)) return false;
@@ -880,6 +916,23 @@ test "congestion: slow start then avoidance and loss" {
     try std.testing.expect(c.ssthresh >= 2000);
     try std.testing.expect(c.cwnd <= before);
     try std.testing.expect(c.cwnd >= 1000);
+}
+
+test "ooo trim: future and overlap cases" {
+    // future fully inside window
+    const a = trimOoo(110, 10, false, 100, 100).?;
+    try std.testing.expectEqual(@as(u32, 110), a.seq);
+    try std.testing.expectEqual(@as(usize, 0), a.off);
+    try std.testing.expectEqual(@as(usize, 10), a.len);
+    // overlap with already received prefix
+    const b = trimOoo(95, 10, false, 100, 100).?;
+    try std.testing.expectEqual(@as(u32, 100), b.seq);
+    try std.testing.expectEqual(@as(usize, 5), b.off);
+    try std.testing.expectEqual(@as(usize, 5), b.len);
+    // fully before window
+    try std.testing.expect(trimOoo(90, 5, false, 100, 100) == null);
+    // outside right edge
+    try std.testing.expect(trimOoo(300, 5, false, 100, 100) == null);
 }
 
 test "ooo helper: window boundary/saturation cases" {
