@@ -108,8 +108,8 @@ fn arpWake() void {
     abi.sys.futexWake(&arp_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
-fn arpWait(expected: u32) void {
-    abi.sys.futexWait(&arp_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+fn arpWait(expected: u32, timeout_ns: u128) void {
+    abi.sys.futexWaitTimeout(&arp_wake_seq.raw, expected, .{ .size = .bits32 }, timeout_ns) catch {};
 }
 
 fn arpLookup(ip: abi.net.Ipv4) ?abi.net.Mac {
@@ -168,8 +168,8 @@ fn pingWake() void {
     abi.sys.futexWake(&ping_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
-fn pingWait(expected: u32) void {
-    abi.sys.futexWait(&ping_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+fn pingWait(expected: u32, timeout_ns: u128) void {
+    abi.sys.futexWaitTimeout(&ping_wake_seq.raw, expected, .{ .size = .bits32 }, timeout_ns) catch {};
 }
 
 //
@@ -409,8 +409,8 @@ fn dhcpWake() void {
     abi.sys.futexWake(&dhcp_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
-fn dhcpWait(expected: u32) void {
-    abi.sys.futexWait(&dhcp_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+fn dhcpWait(expected: u32, timeout_ns: u128) void {
+    abi.sys.futexWaitTimeout(&dhcp_wake_seq.raw, expected, .{ .size = .bits32 }, timeout_ns) catch {};
 }
 
 fn sendDhcp(req: abi.net.dhcp.Request) void {
@@ -495,7 +495,9 @@ fn waitDhcpReply(
         }
         const seq = dhcp_wake_seq.load(.acquire);
         dhcp_lock.unlock();
-        dhcpWait(seq);
+        const now = nowNanos();
+        const rem = if (deadline > now) deadline - now else 0;
+        dhcpWait(seq, @max(rem, 1));
     }
     dhcp_timeout_count += 1;
     log.warn("DHCP: reply timeout xid=0x{x} want={} (total_timeouts={})", .{ xid, @intFromEnum(want), dhcp_timeout_count });
@@ -603,8 +605,8 @@ fn dnsWake() void {
     abi.sys.futexWake(&dns_wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
-fn dnsWait(expected: u32) void {
-    abi.sys.futexWait(&dns_wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+fn dnsWait(expected: u32, timeout_ns: u128) void {
+    abi.sys.futexWaitTimeout(&dns_wake_seq.raw, expected, .{ .size = .bits32 }, timeout_ns) catch {};
 }
 
 fn dnsCacheLookup(name: []const u8) ?abi.net.Ipv4 {
@@ -807,7 +809,8 @@ fn resolveHost(raw_name: []const u8) abi.sys.Error!abi.net.Ipv4 {
                 reply_len = len;
                 break;
             }
-            dnsWait(seq);
+            const rem = if (deadline > nowNanos()) deadline - nowNanos() else 0;
+            dnsWait(seq, @max(rem, 1));
         }
 
         if (reply_len) |len| {
@@ -1147,8 +1150,8 @@ fn tcpWakeSockTick(sock: *TcpSocket) void {
     abi.sys.futexWake(&sock.wake_seq.raw, std.math.maxInt(usize), .{ .size = .bits32 }) catch {};
 }
 
-fn tcpWaitSock(sock: *TcpSocket, expected: u32) void {
-    abi.sys.futexWait(&sock.wake_seq.raw, expected, .{ .size = .bits32 }) catch {};
+fn tcpWaitSock(sock: *TcpSocket, expected: u32, timeout_ns: u128) void {
+    abi.sys.futexWaitTimeout(&sock.wake_seq.raw, expected, .{ .size = .bits32 }, timeout_ns) catch {};
 }
 
 fn tcpWakeListener(listener: *TcpListener) void {
@@ -1645,8 +1648,9 @@ fn tcpConnectBlocking(sock: *TcpSocket) abi.sys.Error!void {
         tcp_lock.unlock();
         if (st == .established) return;
         if (rst or st == .closed) return error.ConnectionRefused;
-        if (nowNanos() >= deadline) return error.TimedOut;
-        tcpWaitSock(sock, wake);
+        const now = nowNanos();
+        if (now >= deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake, @max(deadline - now, 1));
     }
 }
 
@@ -1667,8 +1671,9 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         tcp_lock.unlock();
         if (ok) break;
         if (bad) return error.ConnectionReset;
-        if (nowNanos() >= ack_deadline0) return error.TimedOut;
-        tcpWaitSock(sock, wake0);
+        const now0 = nowNanos();
+        if (now0 >= ack_deadline0) return error.TimedOut;
+        tcpWaitSock(sock, wake0, @max(ack_deadline0 - now0, 1));
     }
 
     var local_port: u16 = undefined;
@@ -1726,8 +1731,9 @@ fn tcpSendBlocking(sock: *TcpSocket, data: []const u8) abi.sys.Error!u16 {
         tcp_lock.unlock();
         if (done) return @intCast(chunk_len);
         if (bad) return error.ConnectionReset;
-        if (nowNanos() >= ack_deadline) return error.TimedOut;
-        tcpWaitSock(sock, wake);
+        const now = nowNanos();
+        if (now >= ack_deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake, @max(ack_deadline - now, 1));
     }
 }
 
@@ -1756,8 +1762,9 @@ fn tcpRecvBlocking(sock: *TcpSocket, max_len: usize) abi.sys.Error!abi.net.Socke
         tcp_lock.unlock();
         if (rst) return error.ConnectionReset;
         if (eof) return .{ .len = 0, .eof = true, .data = @splat(0) };
-        if (nowNanos() >= deadline) return error.TimedOut;
-        tcpWaitSock(sock, wake);
+        const now = nowNanos();
+        if (now >= deadline) return error.TimedOut;
+        tcpWaitSock(sock, wake, @max(deadline - now, 1));
     }
 }
 
@@ -1816,8 +1823,9 @@ fn tcpCloseBlocking(sock: *TcpSocket) void {
         const wake = sock.wake_seq.load(.acquire);
         tcp_lock.unlock();
         if (done) break;
-        if (nowNanos() >= deadline) break;
-        tcpWaitSock(sock, wake);
+        const now = nowNanos();
+        if (now >= deadline) break;
+        tcpWaitSock(sock, wake, @max(deadline - now, 1));
     }
 }
 
@@ -2341,7 +2349,8 @@ fn resolveMac(ip: abi.net.Ipv4) ?abi.net.Mac {
             if (arpLookup(ip)) |m| return m;
             const seq = arp_wake_seq.load(.acquire);
             if (arpLookup(ip)) |m| return m;
-            arpWait(seq);
+            const rem = if (deadline > nowNanos()) deadline - nowNanos() else 0;
+            arpWait(seq, @max(rem, 1));
         }
         if (arpLookup(ip)) |m| return m;
     }
@@ -2361,7 +2370,9 @@ fn waitForPingReply(seq: u16) bool {
         }
         const wake = ping_wake_seq.load(.acquire);
         ping_lock.unlock();
-        pingWait(wake);
+        const now = nowNanos();
+        const rem = if (deadline > now) deadline - now else 0;
+        pingWait(wake, @max(rem, 1));
     }
     ping_lock.lock();
     defer ping_lock.unlock();
