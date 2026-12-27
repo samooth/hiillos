@@ -921,6 +921,7 @@ const TcpSocket = struct {
     pending_payload: [1200]u8 = @splat(0),
     pending_last_ns: u128 = 0,
     pending_retries: u8 = 0,
+    rto: abi.net_tcp.Rto = .{},
     time_wait_since_ns: u128 = 0,
 
     fn resetFields(self: *TcpSocket) void {
@@ -945,6 +946,7 @@ const TcpSocket = struct {
         self.pending_flags = .{};
         self.pending_last_ns = 0;
         self.pending_retries = 0;
+        self.rto = .{};
         self.time_wait_since_ns = 0;
         _ = self.wake_seq.fetchAdd(1, .release);
     }
@@ -1389,6 +1391,9 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                 } else if (flags.syn and flags.ack) {
                     sock.rcv_nxt = seg.header.seq +% 1;
                     sock.snd_una = seg.header.ack;
+                    if (sock.pending_valid and sock.pending_retries == 0 and sock.pending_last_ns != 0) {
+                        sock.rto.sample(nowNanos() -% sock.pending_last_ns);
+                    }
                     sock.pending_valid = false;
                     sock.state = .established;
                     reply = tcpAckReplyLocked(sock);
@@ -1489,7 +1494,13 @@ fn processTcp(src_ip: abi.net.Ipv4, dst_ip: abi.net.Ipv4, payload: []const u8) v
                     sock.pending_valid = false;
                 } else {
                     if (action.accepted_ack) sock.snd_una = seg.header.ack;
-                    if (sock.pending_valid and sock.snd_una == sock.snd_nxt) sock.pending_valid = false;
+                    if (sock.pending_valid and sock.snd_una == sock.snd_nxt) {
+                        if (sock.pending_retries == 0 and sock.pending_last_ns != 0) {
+                            const now_rtt = nowNanos();
+                            sock.rto.sample(now_rtt -% sock.pending_last_ns);
+                        }
+                        sock.pending_valid = false;
+                    }
                     if (action.accept_data) {
                         sock.recvPush(seg.payload[0..action.data_len]);
                         sock.rcv_nxt +%= @intCast(action.data_len);
@@ -1830,7 +1841,7 @@ fn tcpTimerMain() void {
                 if (expire_at < next_ns) next_ns = expire_at;
             }
             if (s.pending_valid and s.pending_last_ns != 0) {
-                const interval = abi.net_tcp.rtoBackoffNs(abi.net_tcp.data_retransmit_interval_ns, s.pending_retries);
+                const interval = s.rto.current();
                 const retransmit_at = s.pending_last_ns +| interval;
                 if (retransmit_at < next_ns) next_ns = retransmit_at;
             }
@@ -1890,13 +1901,14 @@ fn tcpTimerMain() void {
                     now,
                     s.pending_last_ns,
                     s.pending_retries,
-                    abi.net_tcp.rtoBackoffNs(abi.net_tcp.data_retransmit_interval_ns, s.pending_retries),
+                    s.rto.current(),
                     abi.net_tcp.data_max_retries,
                 )) {
                     .none => {},
                     .retransmit => {
                         s.pending_last_ns = now;
                         s.pending_retries += 1;
+                        s.rto.backoff();
                         pending_data[pending_data_n] = .{
                             .out = .{
                                 .remote_ip = s.remote_ip,

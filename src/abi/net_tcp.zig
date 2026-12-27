@@ -57,6 +57,41 @@ pub fn rtoBackoffNs(base_interval_ns: u128, retries: u8) u128 {
     return base_interval_ns * (@as(u128, 1) << shift);
 }
 
+pub const Rto = struct {
+    srtt_ns: ?u128 = null,
+    rttvar_ns: u128 = 0,
+    rto_ns: u128 = data_retransmit_interval_ns,
+
+    pub const min_rto_ns: u128 = 200 * std.time.ns_per_ms;
+    pub const max_rto_ns: u128 = 4 * std.time.ns_per_s;
+
+    pub fn current(self: Rto) u128 {
+        return std.math.clamp(self.rto_ns, min_rto_ns, max_rto_ns);
+    }
+
+    /// Sample RTT from a non-retransmitted segment. Uses Jacobson/Karels-lite.
+    pub fn sample(self: *Rto, rtt_ns: u128) void {
+        const rtt = @max(rtt_ns, @as(u128, 1));
+        if (self.srtt_ns) |srtt| {
+            // RTTVAR = (3*RTTVAR + |SRTT-RTT|) / 4
+            const diff = if (srtt > rtt) srtt - rtt else rtt - srtt;
+            self.rttvar_ns = (3 * self.rttvar_ns + diff) / 4;
+            // SRTT = (7*SRTT + RTT) / 8
+            self.srtt_ns = (7 * srtt + rtt) / 8;
+        } else {
+            self.srtt_ns = rtt;
+            self.rttvar_ns = rtt / 2;
+        }
+        const srtt = self.srtt_ns.?;
+        const rto = srtt + @max(@as(u128, 1) * std.time.ns_per_ms, 4 * self.rttvar_ns);
+        self.rto_ns = std.math.clamp(rto, min_rto_ns, max_rto_ns);
+    }
+
+    pub fn backoff(self: *Rto) void {
+        self.rto_ns = std.math.clamp(self.rto_ns * 2, min_rto_ns, max_rto_ns);
+    }
+};
+
 pub fn isValidSyn(flags: net.tcp.Flags) bool {
     return flags.syn and !flags.ack and !flags.rst and !flags.fin;
 }
@@ -586,6 +621,41 @@ test "timer: rto backoff caps" {
     try std.testing.expectEqual(@as(u128, 400), rtoBackoffNs(100, 2));
     try std.testing.expectEqual(@as(u128, 800), rtoBackoffNs(100, 3));
     try std.testing.expectEqual(@as(u128, 800), rtoBackoffNs(100, 9));
+}
+
+test "rto: initial sample and clamp" {
+    var rto = Rto{};
+    try std.testing.expectEqual(data_retransmit_interval_ns, rto.current());
+    rto.sample(100 * std.time.ns_per_ms);
+    try std.testing.expect(rto.srtt_ns.? == 100 * std.time.ns_per_ms);
+    try std.testing.expect(rto.current() >= Rto.min_rto_ns);
+    try std.testing.expect(rto.current() <= Rto.max_rto_ns);
+}
+
+test "rto: adapts upward and downward" {
+    var rto = Rto{};
+    rto.sample(100 * std.time.ns_per_ms);
+    const fast = rto.current();
+    rto.sample(800 * std.time.ns_per_ms);
+    const slower = rto.current();
+    try std.testing.expect(slower > fast);
+    // converge down
+    var i: usize = 0;
+    while (i < 20) : (i += 1) rto.sample(100 * std.time.ns_per_ms);
+    try std.testing.expect(rto.current() < slower);
+    try std.testing.expect(rto.current() >= Rto.min_rto_ns);
+}
+
+test "rto: backoff doubles and caps" {
+    var rto = Rto{};
+    rto.sample(100 * std.time.ns_per_ms);
+    const c0 = rto.current();
+    rto.backoff();
+    const c1 = rto.current();
+    try std.testing.expect(c1 >= c0 * 2 or c1 == Rto.max_rto_ns);
+    var i: usize = 0;
+    while (i < 20) : (i += 1) rto.backoff();
+    try std.testing.expectEqual(Rto.max_rto_ns, rto.current());
 }
 
 test "synchronized: time_wait acking stays in time_wait" {
