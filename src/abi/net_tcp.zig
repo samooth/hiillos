@@ -732,6 +732,21 @@ test "send queue: push/ack inflight accounting" {
     try std.testing.expectEqual(@as(usize, 0), q.inflight());
 }
 
+test "send queue: partial ack keeps later segment inflight" {
+    var q = SendQueue{};
+    try std.testing.expect(q.push(.{ .seq = 100, .len = 50, .flags = .{ .ack = true, .psh = true }, .valid = true }));
+    try std.testing.expect(q.push(.{ .seq = 150, .len = 50, .flags = .{ .ack = true, .psh = true }, .valid = true }));
+    // ack only first
+    try std.testing.expectEqual(@as(usize, 1), q.ackThrough(150));
+    try std.testing.expectEqual(@as(usize, 1), q.inflight());
+    // duplicate/old ack does not clear remaining
+    try std.testing.expectEqual(@as(usize, 0), q.ackThrough(150));
+    try std.testing.expectEqual(@as(usize, 1), q.inflight());
+    // ack second
+    try std.testing.expectEqual(@as(usize, 1), q.ackThrough(200));
+    try std.testing.expectEqual(@as(usize, 0), q.inflight());
+}
+
 test "sendAllowed: sliding window accounting" {
     // no inflight
     try std.testing.expectEqual(@as(usize, 100), sendAllowed(100, 100, 1000, 1200, 100));
