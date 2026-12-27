@@ -2944,6 +2944,16 @@ pub fn main() !void {
             gateway,
             dns_server,
         });
+        log.info("netd: stats arp_timeouts={} dns_timeouts={} dhcp_timeouts={} dhcp_renew={} dhcp_rebind={} dhcp_expire={} tcp_accept_waiter_full={} tcp_backlog_full={}", .{
+            arp_timeout_count,
+            dns_timeout_count,
+            dhcp_timeout_count,
+            dhcp_renew_count,
+            dhcp_rebind_count,
+            dhcp_expire_count,
+            tcp_accept_waiter_full_count,
+            tcp_backlog_full_count,
+        });
     } else {
         log.warn("netd: no NIC available", .{});
     }

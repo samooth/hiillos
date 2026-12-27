@@ -7,6 +7,7 @@ const timeout_ns = 120 * @as(i96, std.time.ns_per_s);
 var timed_out = std.atomic.Value(bool).init(false);
 var done = std.atomic.Value(bool).init(false);
 var saw_dhcp = std.atomic.Value(bool).init(false);
+var saw_netd_stats = std.atomic.Value(bool).init(false);
 var saw_ping = std.atomic.Value(bool).init(false);
 var saw_resolve = std.atomic.Value(bool).init(false);
 var saw_http_ok = std.atomic.Value(bool).init(false);
@@ -171,9 +172,10 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print(
-        "markers: dhcp={} ping={} resolve={} http={} tls={} https={} tcp_listen={} tcp_accept={} tcp_done={} closed_refused={} wm={} fault={}\n",
+        "markers: dhcp={} stats={} ping={} resolve={} http={} tls={} https={} tcp_listen={} tcp_accept={} tcp_done={} closed_refused={} wm={} fault={}\n",
         .{
             saw_dhcp.load(.seq_cst),
+            saw_netd_stats.load(.seq_cst),
             saw_ping.load(.seq_cst),
             saw_resolve.load(.seq_cst),
             saw_http_ok.load(.seq_cst),
@@ -218,6 +220,7 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id, client_
         std.debug.print("{s}\n", .{line});
 
         if (std.mem.indexOf(u8, line, "DHCP lease:") != null) saw_dhcp.store(true, .seq_cst);
+        if (std.mem.indexOf(u8, line, "netd: stats arp_timeouts=") != null) saw_netd_stats.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "ping 10.0.2.2: sent 1 received 1") != null) saw_ping.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "resolve example.com ->") != null) saw_resolve.store(true, .seq_cst);
         if (std.mem.indexOf(u8, line, "http: HTTP/1.0 200 OK") != null) saw_http_ok.store(true, .seq_cst);
@@ -243,7 +246,7 @@ fn stdoutJob(io: std.Io, stdout: std.Io.File, pid: std.process.Child.Id, client_
         }
 
         if (!done.load(.seq_cst) and
-            saw_dhcp.load(.seq_cst) and saw_ping.load(.seq_cst) and saw_resolve.load(.seq_cst) and
+            saw_dhcp.load(.seq_cst) and saw_netd_stats.load(.seq_cst) and saw_ping.load(.seq_cst) and saw_resolve.load(.seq_cst) and
             saw_http_ok.load(.seq_cst) and saw_tls_ok.load(.seq_cst) and saw_https_ok.load(.seq_cst) and
             saw_closed_host_refused.load(.seq_cst) and
             saw_tcp_echo_listen.load(.seq_cst) and saw_tcp_echo_accept.load(.seq_cst) and saw_tcp_echo_done.load(.seq_cst) and
